@@ -12,6 +12,11 @@ path = "src/main.rs"
 [dependencies]
 spyagentmp-rules = { path = "../rules" }
 npln-server.workspace = true
+seat.workspace = true
 spyagentmp-syslink = { path = "../syslink" }
 product.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+ticket.workspace = true
+serde_json = "1"

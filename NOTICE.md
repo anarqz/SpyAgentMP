@@ -10,6 +10,9 @@ keep it there. The server prints it at start and with `server --version`.
 
 - `npln/` is NobodyPlaysLonelyNow (https://github.com/InfinityMP/NobodyPlaysLonelyNow), a git submodule, under its own
   notice.
+- The server is built with npln-protocol (https://github.com/anarqz/npln-protocol), Infinity's Identity
+  (https://github.com/InfinityMP/identity) and the Infinity SDK (https://github.com/InfinityMP/infinity-sdk), each under
+  its own license, at the commits in `rust/Cargo.lock`.
 - `rust/`, `deploy/docker/`, `compose.yaml`, `.env.example`, `.github/workflows/release.yml`, `tools/release/` and
   `native/build_plugin.py` come from the NobodyPlaysLonelyNow `recomp-online-mod` skill's template.
 - `native/third_party/libjuice/` is libjuice (https://github.com/paullouisageneau/libjuice), under the Mozilla Public

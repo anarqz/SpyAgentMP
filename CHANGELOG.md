@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.4.0
+
+- Server: on NobodyPlaysLonelyNow 031e88e and npln-protocol. It checks the players' passes and stays in the server list
+  with the Infinity SDK. Settings, keys, bans and accounts are used as they are, and SpyAgentMP 2.3.0 plays on it as
+  before. Beside the `[announce]` key it writes files of its own (`.sdk`, `.sdk.network`): the server has to be able to
+  write in that folder. Building it takes Rust 1.89 or newer.
+
 ## 2.3.1
 
 - Server: on NobodyPlaysLonelyNow 13b7890. It can take identity tokens signed under the Identity Provider's other
