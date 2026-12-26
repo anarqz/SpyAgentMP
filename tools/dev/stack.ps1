@@ -8,7 +8,7 @@ Needs the hosts entry "127.0.0.1 infinity.test": Beholder lists only DNS names o
 counts *.test as local, so it accepts plain http:// there.
 
     Identity Provider  127.0.0.1:7999   players reach it as http://infinity.test:7999
-    Beholder           127.0.0.1:7100   the mod's directory: SPYMP_DIRECTORY=http://127.0.0.1:7100
+    Beholder           127.0.0.1:7100   the mod's: INFINITY_BEHOLDER=http://127.0.0.1:7100
     SpyAgentMP seat      127.0.0.1:7000   its endpoint: http://infinity.test:7000 (lobby 8905/8906, UDP 3478/8907/10025)
 
 Everything lives in scratch/dev/. -Stop ends exactly the processes this script started (scratch/dev/pids.txt).

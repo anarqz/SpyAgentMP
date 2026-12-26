@@ -2,6 +2,16 @@
 
 ## 2.4.0
 
+- Sign in with your Infinity account: through the Infinity Launcher you are signed in already, and without it once with
+  Discord on the Online page. It is the same gamertag as before, with its friends. If you don't use the Launcher, you may
+  have to sign in once more after this update.
+- Friends on the Online page: invite them to the server you play on, and join them on theirs.
+- The Online page has the list of servers, a report of a bug (a file with the game's logs on your desktop; nothing is
+  sent by itself), and updates that are in place at the game's next start.
+- When you sign out or change the server during a match, or the server bars you, the game says so and leaves the match.
+- Servers that keep gamertags and PINs of their own work as before. A PIN is only ever sent to the server it is for.
+- 2.3.0 can still be used, and both play together. After going back to it, its account is where it was.
+- The mod's folder has a new file, infinity.dll (Linux: libinfinity.so): Infinity's library.
 - Server: on NobodyPlaysLonelyNow 031e88e and npln-protocol. It checks the players' passes and stays in the server list
   with the Infinity SDK. Settings, keys, bans and accounts are used as they are, and SpyAgentMP 2.3.0 plays on it as
   before. Beside the `[announce]` key it writes files of its own (`.sdk`, `.sdk.network`): the server has to be able to
@@ -12,6 +22,7 @@
 - Server: on NobodyPlaysLonelyNow 13b7890. It can take identity tokens signed under the Identity Provider's other
   public URLs too (`[identity] also_issuer`), for its move from https://id.anarqz.dev to https://id.infinitymp.dev.
   The mod is unchanged: it uses the Identity Provider its server names, and keeps your account across that move.
+
 ## 2.3.0
 
 - The official server is https://spyagentmp.infinitymp.dev. Its old addresses (216.238.102.237:7002 and

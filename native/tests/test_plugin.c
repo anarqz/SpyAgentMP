@@ -1,6 +1,7 @@
 // SpyAgentMP's tests, without the game: the mod's sources against fakes of what GoldenEye 007 XBLA PC and the servers give.
 // Grow a fake API table here as plugin.c grows.
 #include "mod.h"
+#include "net.h"
 #include "page.h"
 #include "seatapi.h"
 #include "syslink.h"
@@ -10,15 +11,44 @@
 #include <stdlib.h>
 #include <string.h>
 
-const char *npln_tr(const char *key, const char *en);
-
-// plugin.c's, which needs the game: its log to stderr
+// ---- plugin.c's, which needs the game: its log to stderr, and settings in memory
 void mod_log(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
+}
+const char *mod_folder(void) { return "."; }
+const char *mod_data(void) { return "."; }
+const char *mod_game_version(void) { return "test"; }
+int mod_instance(void) { return 0; }
+void mod_follow_name(void) {}
+
+static struct { char key[64], value[300]; } kept[64];
+static int find(const char *key) {
+    for (int i = 0; i < 64; i++) if (!strcmp(kept[i].key, key)) return i;
+    return -1;
+}
+int mod_setting(const char *key, char *out, size_t cap) {
+    const int i = find(key);
+    snprintf(out, cap, "%s", i < 0 ? "" : kept[i].value);
+    return out[0] != 0;
+}
+void mod_setting_set(const char *key, const char *value) {
+    int i = find(key);
+    if (i < 0) i = find("");
+    snprintf(kept[i].key, sizeof kept[i].key, "%s", key);
+    snprintf(kept[i].value, sizeof kept[i].value, "%s", value ? value : "");
+}
+static const char *setting(const char *key) {
+    static char v[300];
+    mod_setting(key, v, sizeof v);
+    return v;
+}
+static void settings(const char *const *pairs) {   // these and no others
+    memset(kept, 0, sizeof kept);
+    for (; pairs[0]; pairs += 2) mod_setting_set(pairs[0], pairs[1]);
 }
 
 static int failures;
@@ -59,10 +89,58 @@ static void about_page(void) {
     spymp_page_about(0);
 }
 
+#define OFFICIAL "https://spyagentmp.infinitymp.dev"
+#define OTHER "https://play.example.net"
+#define IDENTITY "https://id.example.net"
+#define SET(...) settings((const char *const[]){__VA_ARGS__, NULL})
+
+// The settings that 2.3.x left, and what it finds again when it is put back.
+static void old_settings(void) {
+    char base[256];
+    OwnAccount a;
+    // nothing at all, and what 2.3.x has after a sign-in: the official server, with an Infinity account
+    SET(NULL);
+    CHECK(own_server(base, sizeof base) == 0 && !strcmp(base, OFFICIAL));
+    SET("server", "http://216.238.102.237:7002", "identity", IDENTITY, "pin_name", "Ann", "pin", "123456", "consent18", "1");
+    own_start();
+    CHECK(!strcmp(setting("server"), OFFICIAL));
+    CHECK(own_server(base, sizeof base) == 0 && !strcmp(base, OFFICIAL));
+    CHECK(!own_read(OFFICIAL, &a));   // an Infinity account's PIN is no server's own
+    CHECK(!strcmp(setting("pin"), "123456") && !strcmp(setting("identity"), IDENTITY));   // and 2.3.x finds it again
+
+    // written by hand: a server with accounts of its own, and one of those
+    SET("server", OTHER, "pin_name", "Rafa", "pin", "222222", "consent18", "1");
+    CHECK(own_server(base, sizeof base) == 1 && !strcmp(base, OTHER));
+    CHECK(own_read(OTHER, &a) && !strcmp(a.name, "Rafa") && !strcmp(a.pin, "222222") && a.consent);
+    CHECK(!own_read("https://another.example.net", &a) && !own_read(OFFICIAL, &a));
+    // to the official one and back: the account is kept, and never the other server's
+    own_select(OFFICIAL, IDENTITY);
+    CHECK(own_server(base, sizeof base) == 0 && !strcmp(base, OFFICIAL) && !strcmp(setting("identity"), IDENTITY));
+    CHECK(!setting("pin")[0] && !setting("pin_name")[0]);
+    CHECK(own_read(OTHER, &a) && !strcmp(a.pin, "222222"));
+    own_select(OTHER, "");
+    CHECK(own_server(base, sizeof base) == 1 && !setting("identity")[0]);
+    CHECK(!strcmp(setting("pin_name"), "Rafa") && !strcmp(setting("pin"), "222222") && !strcmp(setting("consent18"), "1"));
+
+    // a launcher writes only the server: the PIN in use, which is another server's, never goes there
+    mod_setting_set("server", "https://another.example.net");
+    CHECK(own_server(base, sizeof base) == 1 && !own_read(base, &a));
+    own_follow(base, IDENTITY);   // the server says it takes Infinity accounts
+    CHECK(own_server(base, sizeof base) == 0 && !setting("pin")[0]);
+    CHECK(own_read(OTHER, &a) && !strcmp(a.pin, "222222"));
+    own_follow(OTHER, "");   // a late answer of a server that is no longer in use
+    CHECK(own_server(base, sizeof base) == 0 && !strcmp(base, "https://another.example.net"));
+
+    // the policy changed: asked again; signed out: gone, here and in what 2.3.x reads
+    own_select(OTHER, "");
+    own_policy_changed(OTHER);
+    CHECK(own_read(OTHER, &a) && !a.consent && !strcmp(setting("consent18"), "0"));
+    own_forget(OTHER);
+    CHECK(!own_read(OTHER, &a) && !setting("pin")[0] && !setting("acct.list")[0]);
+
+}
+
 int main(void) {
-    CHECK(mod_same_conversions("%d players", "%d joueurs"));
-    CHECK(!mod_same_conversions("%s players", "%d players"));
-    CHECK(strcmp(npln_tr("account.title", "Account"), "Account") == 0);
     char url[64];
     CHECK(syslink_service_of("https://spyagentmp.anarqz.dev", url, sizeof url) && !strcmp(url, "https://spyagentmp.anarqz.dev"));
     CHECK(syslink_service_of("https://spyagentmp.infinitymp.dev", url, sizeof url) && !strcmp(url, "https://spyagentmp.infinitymp.dev"));
@@ -78,6 +156,7 @@ int main(void) {
     CHECK(seatapi_base("https://play.example.net:7000", base, sizeof base) && !strcmp(base, "https://play.example.net:7000"));
     CHECK(seatapi_retired("https://spyagentmp.anarqz.dev") && !seatapi_retired("https://spyagentmp.infinitymp.dev"));
     about_page();
+    old_settings();
     if (failures) return 1;
     puts("spyagentmp tests: ok");
     return 0;

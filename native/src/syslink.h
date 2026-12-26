@@ -11,11 +11,11 @@
 enum { SYSLINK_ROOMS_MAX = 8, SYSLINK_SLOTS = 4, SYSLINK_NAME_MAX = 16 };
 
 enum {
-    SYSLINK_SIGNED_OUT = 0,   // no Infinity account on a server: nothing runs
+    SYSLINK_SIGNED_OUT = 0,   // nobody is signed in: note says what to do
     SYSLINK_SEATING,          // asking the server for a seat (its ticket opens the matches)
     SYSLINK_READY,            // the matches can be listed, hosted, joined
     SYSLINK_REFUSED,          // the server said no (note says why); asked again later
-    SYSLINK_NO_SERVICE,       // the server has no matches service (note says where it was looked for)
+    SYSLINK_NO_SERVICE,       // the server has no matches service, or that one does not answer
 };
 
 // How this copy reaches another member of the match.
@@ -34,7 +34,8 @@ typedef struct {
 
 typedef struct {
     int state;                // SYSLINK_*
-    char note[120];
+    char note[160];
+    char server[64];          // the server's own name; "" while it isn't known
     char error[120];          // why the last host or join failed; "" when it worked, or runs
     int busy;                 // a host, join or leave is under way
     int listed;               // the list below was read at least once
@@ -46,7 +47,7 @@ typedef struct {
     SyslinkMember members[SYSLINK_SLOTS];   // by slot - 1
 } SyslinkView;
 
-// At the game's start, after the online core: sets the transport (inactive until a match is joined) and starts the
+// At the game's start, after net_start: sets the transport (inactive until a match is joined) and starts the
 // threads. Its end comes with syslink_stop, at the game's exit.
 // The matches service's base URL for a seat server's (an https:// server without a port serves both; otherwise it is
 // on the next port). 0: none known.
@@ -60,6 +61,8 @@ void syslink_stop(void);
 void syslink_view(SyslinkView *out);
 // The page shows the matches: the list is read again while it does (every 3 s at most).
 void syslink_watch(void);
+// Who plays or where changed, or Infinity has news of a pass: looked at now.
+void syslink_wake(void);
 void syslink_host(void);
 void syslink_join(uint32_t room);
 void syslink_leave(void);

@@ -4,7 +4,8 @@
 // one on UDP 1000. The game hands each packet to this transport (GeSyslinkTransport) instead of its LAN while the
 // player is in an online match, and this file carries it:
 //
-//   * a seat on the player's Infinity server gives a ticket (seatapi), which the server's matches service takes
+//   * a seat on the server in use (net.h: with the player's Infinity account, or one of the server's own) gives a ticket
+//     (seatapi), which the server's matches service takes
 //     (rust/syslink: rooms of four, and the signalling below);
 //   * in a room, each member has a slot (1-4) and the game sees it at the virtual address 10.88.0.<slot>;
 //   * between every two members, one ICE connection (libjuice): direct when the routers between them allow it, else
@@ -18,11 +19,11 @@
 #include "syslink.h"
 
 #include "mod.h"
+#include "net.h"
+#include "nx_json.h"
 #include "plat.h"
 #include "plat_http.h"
 #include "seatapi.h"
-#include "online/core.h"
-#include "online/nx_json.h"
 
 #include <juice/juice.h>
 
@@ -54,6 +55,7 @@ static PlatThread *g_ctl, *g_events;
 static PlatEvent *g_wake;           // the control thread: a command, a candidate, a state change
 static PlatEvent *g_ev_wake;        // the events thread: a room was entered
 static int g_force_relay;           // SPYMP_SYSLINK_RELAY=1: only relayed paths (to test the TURN relay)
+static char g_bind[48];             // SPYMP_SYSLINK_BIND: the one address of this computer the connections use (tests: 127.0.0.1)
 
 // ---- the state the page sees, and what the threads share (g_lock)
 static PlatLock g_lock = PLAT_LOCK_INIT;
@@ -213,6 +215,7 @@ static juice_agent_t *peer_new_locked(int slot, int offerer) {
     juice_turn_server_t turn = {.host = host, .username = user, .password = pass, .port = (uint16_t)port};
     juice_config_t cfg = {
         .concurrency_mode = JUICE_CONCURRENCY_MODE_POLL,
+        .bind_address = g_bind[0] ? g_bind : NULL,
         .stun_server_host = host[0] ? host : NULL,
         .stun_server_port = (uint16_t)port,
         .turn_servers = host[0] ? &turn : NULL,
@@ -397,23 +400,33 @@ static void events_thread(void *arg) {
 }
 
 // ---- the control thread
+// Who plays, and where. On a server that keeps its own accounts (own), with one of those; else with the Infinity account.
 typedef struct {
-    char server[256], base[256], accounts[300], name[SEATAPI_NAME_MAX + 1], pin[SEATAPI_SECRET_MAX + 1];
-} Account;
+    char base[256], name[SEATAPI_NAME_MAX + 1], pin[SEATAPI_SECRET_MAX + 1];
+    int own;
+} Who;
 
-// The account the settings hold, and the server's base URL. 0: not signed in.
-static int read_account(Account *a) {
-    memset(a, 0, sizeof *a);
-    OnlineSnapshot s;
-    online_core_snapshot(&s);
-    if (!s.has_pin || !s.name[0] || !s.server[0] || !seatapi_base(s.server, a->base, sizeof a->base)) return 0;
-    snprintf(a->server, sizeof a->server, "%s", s.server);
-    snprintf(a->accounts, sizeof a->accounts, "%s", s.accounts[0] ? s.accounts : a->base);
-    snprintf(a->name, sizeof a->name, "%s", s.name);
-    online_core_setting_get("pin", a->pin, sizeof a->pin);
-    return a->pin[0] != 0;
+// 0: nobody can play there yet, and note says what is missing.
+static int read_who(Who *w, char *note, size_t cap) {
+    memset(w, 0, sizeof *w);
+    w->own = own_server(w->base, sizeof w->base);
+    if (w->own) {
+        OwnAccount a;
+        const int there = own_read(w->base, &a);
+        if (there && a.consent) snprintf(w->name, sizeof w->name, "%s", a.name), snprintf(w->pin, sizeof w->pin, "%s", a.pin);
+        else if (there) snprintf(note, cap, "%s", mod_tr("spyagentmp.sl.consent", "Accept the server's privacy policy first: Help & Options, Online Settings, Online."));
+        memset(&a, 0, sizeof a);
+    } else {
+        net_player(w->name, sizeof w->name, note, cap);
+    }
+    if (!w->name[0] && !note[0])
+        snprintf(note, cap, "%s", mod_tr("spyagentmp.sl.sign_in", "Sign in first: Help & Options, Online Settings, Online."));
+    return w->name[0] != 0;
 }
 
+static int same_who(const Who *a, const Who *b) {
+    return !strcmp(a->base, b->base) && a->own == b->own && !strcmp(a->name, b->name) && !strcmp(a->pin, b->pin);
+}
 // The matches service: an https:// server without a port has it on the same address (its proxy sends /syslink/ there),
 // never in the clear; a server with a port, on the next one (7000 -> 7001).
 int syslink_service_of(const char *base, char *out, size_t cap) {
@@ -486,11 +499,8 @@ static void list_rooms(void) {
         if (g_view.state == SYSLINK_NO_SERVICE) g_view.state = SYSLINK_READY, g_view.note[0] = 0;   // it answers again
         plat_unlock(&g_lock);
     } else if (st == 404 || st == 0) {
-        char service[256];
-        plat_lock_shared(&g_lock);
-        snprintf(service, sizeof service, "%s", g_service);
-        plat_unlock_shared(&g_lock);
-        set_note(SYSLINK_NO_SERVICE, "No matches service at %s", service);
+        set_note(SYSLINK_NO_SERVICE, "%s", st ? mod_tr("spyagentmp.sl.no_service", "This server has no matches.")
+                                              : mod_tr("spyagentmp.sl.no_answer", "The server's matches don't answer. Trying again..."));
     }
     free(body);
 }
@@ -585,83 +595,241 @@ static void watch_peers(void) {
         if (reoffer[s]) peer_offer(s);
 }
 
+// The seat at the server in use, and what goes with it: the ticket.
+static struct {
+    char id[80], key[160];
+    uint64_t next;                  // when to ask the server again
+    uint64_t identity_at;           // when it gets a fresh pass
+    uint32_t backoff;
+    int looked;                     // the server said who it is
+} g_seat;
+
+static void seat_forget(void) {
+    memset(g_seat.id, 0, sizeof g_seat.id), memset(g_seat.key, 0, sizeof g_seat.key);
+    plat_lock(&g_lock);
+    g_ticket[0] = 0;
+    g_view.nrooms = 0, g_view.listed = 0;
+    plat_unlock(&g_lock);
+}
+
+// was leaves: out of the match, and the seat given back.
+static void seat_end(const Who *was) {
+    if (atomic_load(&g_my_slot)) {
+        char tmp[256];
+        service_call("POST", "/syslink/v1/leave", NULL, tmp, sizeof tmp, 5000);
+        out_of_room("the account or the server changed");
+    }
+    if (g_seat.id[0]) {
+        seatapi_leave(was->base, g_seat.id, g_seat.key);
+        net_playing_on(NULL);
+    }
+    seat_forget();
+}
+
+// Why there is no seat: said once, and shown until the answer is another. A server's own words may name an address, which
+// is nothing for the player to read.
+static void refused(const char *why) {
+    plat_lock_shared(&g_lock);
+    const int again = g_view.state == SYSLINK_REFUSED && !strncmp(g_view.note, why, sizeof g_view.note - 1);
+    plat_unlock_shared(&g_lock);
+    if (again) return;
+    set_note(SYSLINK_REFUSED, "%s", why);
+    mod_log("syslink: no seat: %s", why);
+}
+
+static void waiting(const char *text) {   // a refusal stays until the answer is another
+    plat_lock_shared(&g_lock);
+    const int refused_now = g_view.state == SYSLINK_REFUSED;
+    plat_unlock_shared(&g_lock);
+    if (!refused_now) set_note(SYSLINK_SEATING, "%s", text);
+}
+
+static void again_later(const SeatApiResult *r) {
+    g_seat.next = plat_ms() + (r->retry_after > 0 ? (uint64_t)r->retry_after * 1000 : g_seat.backoff);
+    g_seat.backoff = g_seat.backoff * 2 > 120000 ? 120000 : g_seat.backoff * 2;
+}
+
+// Asks the server who it is: its name, and whose accounts it takes. The settings then say so too (own_server).
+static void look_at_server(const char *base) {
+    SeatApiStatus st;
+    memset(&st, 0, sizeof st);
+    const SeatApiResult r = seatapi_status(base, &st);
+    free(st.lobby_ca);
+    if (r.status != 200) {
+        mod_log("syslink: %s: no status (%d %s)", base, r.status, r.code);
+        refused(r.status ? mod_tr("spyagentmp.sl.no_server", "The server can't be used right now. Trying again...")
+                         : mod_tr("spyagentmp.sl.e_offline", "The server does not answer."));
+        again_later(&r);
+        return;
+    }
+    g_seat.looked = 1, g_seat.next = 0, g_seat.backoff = 5000;
+    own_follow(base, st.identity);
+    mod_follow_name();
+    char service[256] = "";
+    const int has = service_of(base, service, sizeof service);
+    plat_lock(&g_lock);
+    snprintf(g_service, sizeof g_service, "%s", service);
+    snprintf(g_view.server, sizeof g_view.server, "%s", st.name);
+    plat_unlock(&g_lock);
+    if (has) waiting(mod_tr("spyagentmp.sl.seating", "Connecting to the server..."));
+    mod_log("syslink: %s (%s), accounts %s, matches at %s", base, st.name, st.identity[0] ? st.identity : "of its own", has ? service : "no address");
+}
+
+// Asks for a seat. 0: not yet, and it is not the server's answer that r would hold.
+static int seat_join(const Who *w, SeatApiView *v, SeatApiResult *r) {
+    if (w->own) {
+        waiting(mod_tr("spyagentmp.sl.seating", "Connecting to the server..."));
+        *r = seatapi_join(w->base, w->name, w->pin, v);
+        return 1;
+    }
+    char pass[INFINITY_MAX_PASS], why[120];
+    const int e = net_pass(w->base, pass, sizeof pass, why, sizeof why);
+    if (e == INFINITY_OK) {
+        *r = seatapi_join_token(w->base, pass, v);
+        memset(pass, 0, sizeof pass);
+        return 1;
+    }
+    // Infinity asks its network again by itself: here only what it said is looked at. (Just after a sign-in it knows the
+    // player a moment before it has passes for them: that is no refusal.)
+    if (e == INFINITY_WAIT || e == INFINITY_E_SIGNED_OUT) waiting(mod_tr("spyagentmp.sl.seating", "Connecting to the server..."));
+    else if (e == INFINITY_E_UPDATE) refused(mod_tr("spyagentmp.sl.old", "This SpyAgentMP is too old: update it on the Online page."));
+    else if (e == INFINITY_E_REFUSED) refused(why[0] ? why : mod_tr("spyagentmp.sl.infinity_no", "Infinity doesn't let you play on this server."));
+    else refused(mod_tr("spyagentmp.sl.infinity_off", "Infinity does not answer. Trying again..."));
+    g_seat.next = plat_ms() + (e == INFINITY_WAIT || e == INFINITY_E_SIGNED_OUT ? 0 : 1000);
+    return 0;
+}
+
+// The server reads the player's friends with a fresh pass, and knows that the account still may play.
+static void seat_identity(const Who *w) {
+    char pass[INFINITY_MAX_PASS], why[120];
+    const int e = net_pass(w->base, pass, sizeof pass, why, sizeof why);
+    if (e == INFINITY_WAIT) return;   // at the next poll
+    SeatApiResult r = {0};
+    if (e == INFINITY_OK) r = seatapi_session_identity(w->base, g_seat.id, g_seat.key, pass);
+    memset(pass, 0, sizeof pass);
+    const int ok = r.status / 100 == 2;
+    if (!ok) mod_log("syslink: no fresh pass for the seat (%d, %d %s)", e, r.status, r.code);
+    g_seat.identity_at = plat_ms() + (ok ? 300000 : 60000);
+}
+
+static void seat_said_no(const Who *w, const SeatApiResult *r, int joining) {
+    mod_log("syslink: seat %s failed (%d %s)", joining ? "join" : "poll", r->status, r->code);
+    const int barred = r->status == 401 || r->status == 403;
+    if (!joining && !barred && r->status != 404 && r->status != 410) {   // it may still be there: the match goes on
+        again_later(r);
+        return;
+    }
+    seat_forget();
+    if (!joining) net_playing_on(NULL);
+    g_seat.looked = 0;   // another server may be there now, or it takes other accounts
+    if (w->own && !strcmp(r->code, "PRIVACY_REQUIRED")) {   // its policy is another one now: the page asks for the consent
+        own_policy_changed(w->base);
+        return;
+    }
+    if (!joining && !barred) {   // it was restarted: a new seat
+        waiting(mod_tr("spyagentmp.sl.seating", "Connecting to the server..."));
+        g_seat.next = plat_ms() + 1000;
+        return;
+    }
+    const char *text = r->message[0] && !strstr(r->message, "://") ? r->message : mod_tr("spyagentmp.sl.no", "The server doesn't let you in.");
+    if (!r->status) text = mod_tr("spyagentmp.sl.e_offline", "The server does not answer.");
+    else if (!strcmp(r->code, "UPDATE_REQUIRED")) text = mod_tr("spyagentmp.sl.old", "This SpyAgentMP is too old: update it on the Online page.");
+    else if (!strcmp(r->code, "PIN_WRONG")) text = mod_tr("spyagentmp.sl.pin", "The server doesn't know this PIN. Sign in again on the Online page.");
+    if (barred) out_of_room("the server ended the seat");
+    refused(text);
+    // A refusal stays one until the player, or somebody at the server, does something about it: never asked in a row. An
+    // account's PIN not before it is another one (ctl_thread starts anew then).
+    if (barred && w->own && r->status == 401) g_seat.next = UINT64_MAX;
+    else if (barred) g_seat.next = plat_ms() + (r->status == 401 && g_seat.backoff == 5000 ? 10000 : 60000), g_seat.backoff = 10000;
+    else again_later(r);
+}
+
+static void seat_step(const Who *w) {
+    SeatApiView v;
+    SeatApiResult r = {0};
+    memset(&v, 0, sizeof v);
+    const int joining = !g_seat.id[0];
+    if (joining) {
+        if (!seat_join(w, &v, &r)) return;
+    } else {
+        if (!w->own && plat_ms() >= g_seat.identity_at) seat_identity(w);
+        r = seatapi_poll(w->base, g_seat.id, g_seat.key, &v);
+    }
+    if (r.status / 100 != 2) {
+        seat_said_no(w, &r, joining);
+        return;
+    }
+    g_seat.backoff = 5000;
+    if (joining) g_seat.identity_at = plat_ms() + 300000;
+    if (v.session_id[0]) snprintf(g_seat.id, sizeof g_seat.id, "%s", v.session_id);
+    if (v.session_key[0]) snprintf(g_seat.key, sizeof g_seat.key, "%s", v.session_key);
+    if (!strcmp(v.state, "seated") && v.ticket[0]) {
+        plat_lock(&g_lock);
+        const int first = !g_ticket[0];
+        snprintf(g_ticket, sizeof g_ticket, "%s", v.ticket);
+        if (first) g_view.state = SYSLINK_READY, g_view.note[0] = 0;
+        plat_unlock(&g_lock);
+        if (first) {
+            mod_log("syslink: %s is seated on %s", w->name, w->base);
+            g_list_at = 0;
+            if (!w->own) net_playing_on(w->base);
+        }
+    } else set_note(SYSLINK_SEATING, "In the server's queue (%d of %d)...", v.position, v.seats_total);
+    g_seat.next = plat_ms() + (uint64_t)(v.next_poll_ms > 0 ? v.next_poll_ms : 10000);
+}
+
 static void ctl_thread(void *arg) {
     (void)arg;
-    Account acct, now_acct;
-    memset(&acct, 0, sizeof acct);
-    char session_id[80] = "", session_key[160] = "";
-    uint64_t seat_at = 0;
-    uint32_t backoff = 5000;
+    Who who, now;
+    memset(&who, 0, sizeof who);
+    int left_match = 0;             // the change below ended a match: 1, and 2 once the player was told
+    const uint64_t began = plat_ms();
+    g_seat.backoff = 5000;
     while (!atomic_load(&g_stop)) {
-        // the account: a change (signed out, another gamertag or server) ends the seat and the match
-        const int signed_in = read_account(&now_acct);
-        if (!signed_in || strcmp(now_acct.base, acct.base) || strcmp(now_acct.name, acct.name) || strcmp(now_acct.pin, acct.pin)) {
-            if (atomic_load(&g_my_slot)) {
-                char tmp[256];
-                service_call("POST", "/syslink/v1/leave", NULL, tmp, sizeof tmp, 5000);
-                out_of_room("the account changed");
-            }
-            if (session_id[0]) seatapi_leave(acct.base, session_id, session_key);
-            session_id[0] = session_key[0] = 0;
-            plat_lock(&g_lock);
-            g_ticket[0] = 0;
-            g_view.nrooms = 0, g_view.listed = 0;
-            plat_unlock(&g_lock);
-            acct = now_acct;
-            seat_at = 0, backoff = 5000;
-            if (!signed_in) set_note(SYSLINK_SIGNED_OUT, "Sign in first: Help & Options, Online Settings, Online.");
-            else {
-                char service[256] = "";
-                if (!service_of(acct.base, service, sizeof service)) {
-                    set_note(SYSLINK_NO_SERVICE, "No matches service known for %s", acct.base);
-                    acct.base[0] = 0;   // looked at again when the account changes
-                } else {
-                    plat_lock(&g_lock);
-                    snprintf(g_service, sizeof g_service, "%s", service);
-                    plat_unlock(&g_lock);
-                    set_note(SYSLINK_SEATING, "Connecting to %s...", acct.server);
-                    mod_log("syslink: %s on %s, matches at %s", acct.name, acct.base, service);
-                }
-            }
-        }
-        if (atomic_exchange(&g_ticket_bad, 0) && session_id[0]) {   // the ticket lapsed: a new seat
-            seatapi_leave(acct.base, session_id, session_key);
-            session_id[0] = 0, seat_at = 0;
-        }
-        // the seat: joined, then polled; the ticket comes with it
-        if (signed_in && acct.base[0] && plat_ms() >= seat_at) {
-            SeatApiView v;
-            memset(&v, 0, sizeof v);
-            const int joining = !session_id[0];
-            SeatApiResult r = joining ? seatapi_join_account(acct.base, acct.accounts, acct.name, acct.pin, &v)
-                                      : seatapi_poll(acct.base, session_id, session_key, &v);
-            if (r.status / 100 == 2) {
-                backoff = 5000;
-                if (v.session_id[0]) snprintf(session_id, sizeof session_id, "%s", v.session_id);
-                if (v.session_key[0]) snprintf(session_key, sizeof session_key, "%s", v.session_key);
-                if (!strcmp(v.state, "seated") && v.ticket[0]) {
-                    plat_lock(&g_lock);
-                    const int first = !g_ticket[0];
-                    snprintf(g_ticket, sizeof g_ticket, "%s", v.ticket);
-                    if (first) g_view.state = SYSLINK_READY, g_view.note[0] = 0;
-                    plat_unlock(&g_lock);
-                    if (first) {
-                        mod_log("syslink: seated on %s", acct.base);
-                        g_list_at = 0;
-                    }
-                } else set_note(SYSLINK_SEATING, "In the server's queue (%d of %d)...", v.position, v.seats_total);
-                seat_at = plat_ms() + (uint64_t)(v.next_poll_ms > 0 ? v.next_poll_ms : 10000);
-            } else {
-                if (r.status == 404 || r.status == 410) session_id[0] = 0;
-                set_note(SYSLINK_REFUSED, "The server said no: %s", r.message[0] ? r.message : r.code[0] ? r.code : "no answer");
-                mod_log("syslink: seat %s failed (%d %s), again in %u s", joining ? "join" : "poll", r.status, r.code,
-                        (unsigned)(backoff / 1000));
+        // a change (signed out, another account or server) ends the seat and the match, and the player hears of it
+        char missing[120] = "";
+        const int in = read_who(&now, missing, sizeof missing);
+        if (!same_who(&now, &who)) {
+            if (atomic_load(&g_my_slot)) left_match = 1;
+            seat_end(&who);
+            if (strcmp(now.base, who.base)) {
+                g_seat.looked = 0;
                 plat_lock(&g_lock);
-                g_ticket[0] = 0;
+                g_view.server[0] = 0;
                 plat_unlock(&g_lock);
-                seat_at = plat_ms() + (r.retry_after > 0 ? (uint64_t)r.retry_after * 1000 : backoff);
-                backoff = backoff * 2 > 120000 ? 120000 : backoff * 2;
             }
+            who = now;
+            g_seat.next = 0, g_seat.backoff = 5000;
+            set_note(SYSLINK_SEATING, "%s", mod_tr("spyagentmp.sl.seating", "Connecting to the server..."));
+            if (in) mod_log("syslink: %s on %s", who.name, who.base);
+            if (in && left_match == 1) {
+                plat_lock(&g_lock);
+                snprintf(g_view.error, sizeof g_view.error, "%s", mod_tr("spyagentmp.sl.changed", "Your account or server changed: you left the match."));
+                plat_unlock(&g_lock);
+            }
+            if (in) left_match = 0;
+        }
+        if (atomic_exchange(&g_ticket_bad, 0) && g_seat.id[0]) {   // the ticket lapsed: a new seat
+            seatapi_leave(who.base, g_seat.id, g_seat.key);
+            seat_forget();
+            g_seat.next = 0;
+        }
+        plat_lock_shared(&g_lock);
+        const int served = g_service[0] != 0;
+        plat_unlock_shared(&g_lock);
+        if (!g_seat.looked) {
+            if (plat_ms() >= g_seat.next) {
+                look_at_server(who.base);
+                if (g_seat.looked) continue;   // whose accounts it takes may have changed who plays
+            }
+        } else if (!served) {
+            set_note(SYSLINK_NO_SERVICE, "%s", mod_tr("spyagentmp.sl.no_service", "This server has no matches."));
+        } else if (in && plat_ms() >= g_seat.next) {
+            seat_step(&who);
+        }
+        if (!in && plat_ms() - began > 2000) {   // (Infinity reads who is signed in just after it started)
+            set_note(SYSLINK_SIGNED_OUT, "%s%s", left_match ? mod_tr("spyagentmp.sl.left", "You left the match. ") : "", missing);
+            if (left_match) left_match = 2;
         }
         plat_lock_shared(&g_lock);
         const int ready = g_ticket[0] != 0;
@@ -677,9 +845,10 @@ static void ctl_thread(void *arg) {
             watch_peers();
         } else {
             plat_lock(&g_lock);
-            atomic_store(&g_cmd, CMD_NONE);
+            const int cmd = atomic_exchange(&g_cmd, CMD_NONE);
             g_view.busy = 0;
             plat_unlock(&g_lock);
+            if (cmd == CMD_LEAVE) out_of_room("left");   // the service hears nothing without a ticket: it drops who is silent
         }
         plat_event_wait(g_wake, 500);
     }
@@ -689,7 +858,7 @@ static void ctl_thread(void *arg) {
         char tmp[256];
         service_call("POST", "/syslink/v1/leave", NULL, tmp, sizeof tmp, 2000);
     }
-    if (session_id[0]) seatapi_leave(acct.base, session_id, session_key);
+    if (g_seat.id[0]) seatapi_leave(who.base, g_seat.id, g_seat.key);
 }
 
 // ---- the transport (the game's threads)
@@ -763,6 +932,9 @@ static void command(int cmd, uint32_t room) {
     plat_unlock(&g_lock);
     if (g_wake) plat_event_set(g_wake);
 }
+void syslink_wake(void) {
+    if (g_wake) plat_event_set(g_wake);
+}
 void syslink_host(void) { command(CMD_HOST, 0); }
 void syslink_join(uint32_t room) { command(CMD_JOIN, room); }
 void syslink_leave(void) { command(CMD_LEAVE, 0); }
@@ -810,8 +982,10 @@ const GePluginOnline *syslink_online(void) { return &kOnline; }
 
 void syslink_start(const GePluginApi *api, GePlugin *self) {
     g_api = api, g_self = self;
+    seatapi_set_mod_version(SPYMP_VERSION);
     char v[16] = "";
     g_force_relay = plat_getenv("SPYMP_SYSLINK_RELAY", v, sizeof v) && v[0] == '1';
+    if (!plat_getenv("SPYMP_SYSLINK_BIND", g_bind, sizeof g_bind)) g_bind[0] = 0;
     juice_set_log_handler(juice_log);
     juice_set_log_level(plat_getenv("SPYMP_SYSLINK_DEBUG", v, sizeof v) && v[0] == '1' ? JUICE_LOG_LEVEL_DEBUG : JUICE_LOG_LEVEL_WARN);
     g_wake = plat_event_new(0);

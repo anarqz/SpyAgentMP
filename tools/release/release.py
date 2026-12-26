@@ -3,12 +3,13 @@
 
     python tools/release/release.py [--zig PATH] [--skip-tests]
 
-SHA256SUMS's first line is "# spyagentmp <version>"; the mod core's updater checks the zip against it.
+SHA256SUMS's first line is "# spyagentmp <version>"; the mod's updater checks the zip against it.
 .github/workflows/release.yml runs this for a tag.
 """
 import argparse
 import hashlib
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,9 @@ def main():
     ap.add_argument("--skip-tests", action="store_true")
     a = ap.parse_args()
     v = (ROOT / "VERSION").read_text().strip()
+    # players sign in with the mod's app at Infinity
+    if not re.search(r'^APP_ID = "app_spyagentmp_[0-9a-f]{20,}"$', (ROOT / "native" / "build_plugin.py").read_text(encoding="utf-8"), re.M):
+        sys.exit("native/build_plugin.py has no App ID of Infinity's site: nobody could sign in")
     zig = ["--zig", a.zig] if a.zig else []
     py = [sys.executable, "-X", "utf8", str(ROOT / "native" / "build_plugin.py")]
     if not a.skip_tests:

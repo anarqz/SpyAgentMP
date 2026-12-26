@@ -7,13 +7,18 @@
 // The text of key in the mod's catalogs for the player's language, else en (i18n.c).
 const char *mod_tr(const char *key, const char *en);
 
-// The text of "npln." + key: the mod core's texts (core_host.c).
-const char *npln_tr(const char *key, const char *en) __attribute__((format_arg(2)));
-
-// One line into spyagentmp.log and the runtime's log.
+// ---- plugin.c, over the game's plugin API. Any thread.
+// One line into the game's log, tagged with the mod's name.
 void mod_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-
-// 1 when text asks printf for what en asks: the same conversions, in the same order (core_host.c).
-int mod_same_conversions(const char *text, const char *en);
+const char *mod_folder(void);           // <game>/mods/spyagentmp
+const char *mod_data(void);             // a folder of the mod's own for this player's data
+const char *mod_game_version(void);
+int mod_instance(void);                 // the game's --instance N; 0 when it has none
+// The mod's settings, this player's. 1 when key has a value. value NULL: none any more.
+int mod_setting(const char *key, char *out, size_t cap);
+void mod_setting_set(const char *key, const char *value);
+// The game plays under the gamertag of whoever is signed in on the server in use, and under the player's own name
+// else: called after every change to either.
+void mod_follow_name(void);
 
 #endif

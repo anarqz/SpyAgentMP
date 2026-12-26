@@ -5,17 +5,21 @@
     python native/build_plugin.py --test
 
 Writes native/build/mods/spyagentmp/ (the runtime's manifest, plugin/spyagentmp.dll|libspyagentmp.so, i18n/, assets/,
-hooks.txt, and the mod's updater) and, with --package, native/build/spyagentmp-mod-<VERSION>.zip, which extracts into
+hooks.txt, the mod's updater, and Infinity's library with the licenses of what is in it) and, with --package, native/build/spyagentmp-mod-<VERSION>.zip, which extracts into
 GoldenEye 007 XBLA PC's mods folder and is the asset the updater downloads. --install copies the mod folder into GAMEDIR/mods/.
---test builds and runs native/tests/test_plugin.c for this machine.
+--test builds and runs native/tests/test_plugin.c for this machine, and native/tests/online.py: players without the game
+(native/tests/player.c) that meet on this mod's own server with a whole Infinity on this computer.
 
-The game-independent modules are the NPLN mod core's (npln/mod-core, a git submodule: git submodule update --init),
-compiled into the same library as SpyAgentMP (PRODUCT). Needs Zig 0.15.
+Two git submodules (git submodule update --init): infinity-sdk, the player's account, friends, server list, updater and bug
+report; and npln/mod-core, the client of the seat server. Needs Zig 0.15 and Rust, and for the Linux library
+cargo-zigbuild (cargo install cargo-zigbuild) and rustup target add x86_64-unknown-linux-gnu.
 Lines marked RUNTIME: are where this file meets GoldenEye 007 XBLA PC's mod API; fit them to it.
 """
 import argparse
 import json
+import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -29,25 +33,31 @@ PACKAGE = HERE / "package"
 CORE_DIR = ROOT / "npln" / "mod-core"
 if not (CORE_DIR / "modcore.py").exists():
     sys.exit("npln/mod-core is not here: git submodule update --init")
+SDK = ROOT / "infinity-sdk"
+if not (SDK / "parts" / "parts.py").exists():
+    sys.exit("infinity-sdk is not here: git submodule update --init")
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(CORE_DIR))
+sys.path[:0] = [str(CORE_DIR), str(SDK / "parts")]
 import modcore  # noqa: E402
+import parts  # noqa: E402
 
 MOD_ID = "spyagentmp"
-GAME_ID = "spyagentmp"          # at Beholder and the Identity Provider
+GAME_ID = "spyagentmp"          # at Infinity
+# The App ID of the mod's app on Infinity's site: no secret. (The game's id alone does for infinity-dev, not for Infinity.)
+APP_ID = "app_spyagentmp_9114f05477fc1bc8a6445008"
 MOD_NAME = "SpyAgentMP"
 MOD_REPO = "InfinityMP/SpyAgentMP"            # the updater's GitHub repo
-RUNTIME_NAME = "GoldenEye-007-XBLA-PC"
 ENV = "SPYMP"
 OFFICIAL_SERVER = "https://spyagentmp.infinitymp.dev"
 # The official server's old addresses, lowercase, the oldest first: a setting or a listing that names one is the
-# official server at OFFICIAL_SERVER (npln mod-core seatapi.h).
+# official server at OFFICIAL_SERVER (npln mod-core seatapi.h), and its own accounts stay under the first one's key.
 RETIRED_SERVERS = "http://216.238.102.237:7002,https://spyagentmp.anarqz.dev"
-PRODUCT = modcore.product_defines(id=MOD_ID, name=MOD_NAME, repo=MOD_REPO, env=ENV, runtime=RUNTIME_NAME, game=GAME_ID,
-                                  default_server=OFFICIAL_SERVER, retired_server=RETIRED_SERVERS)
+NAMES = parts.defines(id=MOD_ID, name=MOD_NAME, repo=MOD_REPO, env=ENV)
+PRODUCT = [*modcore.product_defines(id=MOD_ID, game=GAME_ID, default_server=OFFICIAL_SERVER, retired_server=RETIRED_SERVERS),
+           *NAMES, f'-D{ENV}_APP_ID="{APP_ID}"']
 
 # The mod's own sources (native/src). Add each new file here.
-SOURCES = ["plugin.c", "page.c", "core_host.c", "i18n.c", "syslink.c"]
+SOURCES = ["plugin.c", "page.c", "i18n.c", "net.c", "own.c", "syslink.c", "nx_json.c"]
 # libjuice (third_party/libjuice, MPL-2.0): the ICE connections of System Link over the internet. Its own warnings
 # are its own: built without -Werror and the mod's warning set.
 JUICE = HERE / "third_party" / "libjuice"
@@ -59,7 +69,19 @@ JUICE_LIBS = {"windows": ["-lbcrypt", "-liphlpapi"], "linux": []}
 # Linux: glibc 2.31, so the library also loads on older distributions and container runtimes.
 TARGETS = {"windows": ("x86_64-windows-gnu", f"{MOD_ID}.dll"), "linux": ("x86_64-linux-gnu.2.31", f"lib{MOD_ID}.so")}
 WARN = ["-Wall", "-Wextra", "-Werror", "-std=c11"]
-INCLUDE = ["-I", str(JUICE / "include"), "-DJUICE_STATIC", "-I", str(SRC), "-I", str(modcore.SRC), "-I", str(modcore.SRC / "online"), "-I", str(modcore.SRC / "updater")]
+INCLUDE = ["-I", str(JUICE / "include"), "-DJUICE_STATIC", "-I", str(SRC), "-I", str(modcore.SRC),
+           "-I", str(SDK / "include"), "-I", str(SDK / "parts" / "include")]
+# What is taken of the mod core: the seat server's client, and the system layer under it
+SEAT_CLIENT = {
+    "windows": (["seatapi.c", "plat_win.c", "plat_http_win.c", "plat_secret_win.c"], ["-lws2_32", "-lwinhttp", "-lcrypt32"]),
+    "linux": (["seatapi.c", "plat_posix.c", "plat_http_posix.c", "plat_secret_posix.c"], ["-lpthread", "-ldl"]),
+}
+# Infinity's library: Rust's target, and the file in the mod's folder. Not in plugin/: the runtime loads whatever is in
+# there as a plugin.
+LIBRARY = {
+    "windows": ("x86_64-pc-windows-msvc", "infinity.dll"),
+    "linux": ("x86_64-unknown-linux-gnu.2.31", "libinfinity.so"),
+}
 
 
 def version():
@@ -67,8 +89,68 @@ def version():
 
 
 def core_sources(target):
-    plat, libs = modcore.PLAT[target]
-    return [str(modcore.SRC / s) for s in modcore.SOURCES + plat], libs
+    client, libs = SEAT_CLIENT[target]
+    system = parts.SYSTEM[target]
+    optional = [s for part in ("page", "update", "report") for s in parts.PARTS[part]]
+    sources = [modcore.SRC / s for s in client] + [SDK / "parts" / s for s in [*optional, *system["sources"], *system["http"]]]
+    return [str(s) for s in sources], list(dict.fromkeys(libs + system["link"]))
+
+
+def cargo(cmd, cwd, zig):
+    """In the crate's own folder (its .cargo/config.toml counts), into rust/target, which every build here shares."""
+    cmd = ["cargo", *cmd, "--locked", "--target-dir", str(ROOT / "rust" / "target"), *(["-j", os.environ["SPYMP_JOBS"]] if os.environ.get("SPYMP_JOBS") else [])]
+    print("+", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True, cwd=cwd, env=dict(os.environ, CARGO_ZIGBUILD_ZIG_PATH=str(zig)))
+
+
+def build_library(zig, target):
+    """Infinity's library from the SDK's source. Returns the file."""
+    triple, name = LIBRARY[target]
+    cargo(["zigbuild" if target == "linux" else "build", "--release", "-p", "infinity", "--target", triple], SDK, zig)
+    return ROOT / "rust" / "target" / triple.removesuffix(".2.31") / "release" / name
+
+
+def library_licenses(out):
+    """What Infinity's library is made of, with everybody's license texts: into one file beside it."""
+    crates = {}
+    for triple in ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"):
+        said = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", triple],
+                              check=True, cwd=SDK, stdout=subprocess.PIPE).stdout
+        meta = json.loads(said)
+        packages = {p["id"]: p for p in meta["packages"]}
+        nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+        todo = [i for i, p in packages.items() if p["name"] == "infinity"]
+        while todo:
+            i = todo.pop()
+            if i in crates:
+                continue
+            crates[i] = packages[i]
+            todo += [d["pkg"] for d in nodes[i]["deps"] if any(k["kind"] is None for k in d["dep_kinds"])]
+    lines, texts = [], {}
+    for p in sorted(crates.values(), key=lambda p: (p["name"], p["version"])):
+        folder = pathlib.Path(p["manifest_path"]).parent
+        files = [f for f in sorted(folder.iterdir()) if f.is_file() and re.match(r"(?i)(licen[cs]e|copying|notice|unlicense)", f.name)]
+        if not files and p["source"] is None or "git+" in (p["source"] or ""):   # one of a repository's: its license is at the top
+            up = next((d for d in folder.parents if (d / "LICENSE").exists()), None)
+            files = files or ([up / "LICENSE"] if up else [])
+        named = f"{p['name']} {p['version']}"
+        lines.append(f"{named}: {p['license'] or 'see its text'}" + (f", {p['repository']}" if p["repository"] else ""))
+        for f in files:
+            texts.setdefault(f.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").strip(), []).append(named)
+    # and what the mod and its updater take of the SDK in C
+    theirs = (SDK / "parts" / "src" / "qrcodegen.c").read_text(encoding="utf-8").replace("\r\n", "\n")
+    notice = next(c for c in re.findall(r"/\*(.*?)\*/", theirs, re.S) if "Copyright" in c)
+    notice = "\n".join(line.strip().removeprefix("*").strip() for line in notice.strip().splitlines())
+    for named, text in (("Infinity SDK, parts", (SDK / "parts" / "LICENSE").read_text(encoding="utf-8").replace("\r\n", "\n").strip()),
+                        ("QR Code generator library", notice)):
+        texts.setdefault(text, []).append(named)
+    said = ["The mod and its updater have parts of the Infinity SDK (MIT, https://github.com/InfinityMP/infinity-sdk) in them, with the "
+            "QR Code generator library (MIT, https://www.nayuki.io/page/qr-code-generator-library).", "",
+            "Infinity's library (infinity.dll, libinfinity.so) is built from these:", "", *lines]
+    for text, of in texts.items():
+        said += ["", "=" * 100, ", ".join(dict.fromkeys(of)), "=" * 100, "", text]
+    out.write_text("\n".join(said) + "\n", encoding="utf-8", newline="\n")
+    print(f"licenses: {len(crates)} crates, {len(texts)} texts", flush=True)
 
 
 def mod_dir():
@@ -76,7 +158,7 @@ def mod_dir():
 
 
 def run(cmd):
-    print("+", " ".join(str(c) for c in cmd))
+    print("+", " ".join(str(c) for c in cmd), flush=True)
     subprocess.run([str(c) for c in cmd], check=True)
 
 
@@ -94,10 +176,10 @@ def build_juice(zig, triple, target, debug):
     return objs
 
 
-def build(zig, target, debug):
+def build(zig, target, debug, out_dir):
+    """The plugin into out_dir. Returns the file."""
     triple, name = TARGETS[target]
     juice = build_juice(zig, triple, target, debug)
-    out_dir = mod_dir() / "plugin"
     out_dir.mkdir(parents=True, exist_ok=True)
     core, libs = core_sources(target)
     cmd = [zig, "cc", "-target", triple, "-shared", "-fvisibility=hidden", "-O0" if debug else "-O2", "-g" if debug else "-s",
@@ -108,22 +190,24 @@ def build(zig, target, debug):
     run(cmd + libs + JUICE_LIBS[target])
     for junk in list(out_dir.glob("*.lib")) + ([] if debug else list(out_dir.glob("*.pdb"))):
         junk.unlink()
+    return out_dir / name
 
 
 def build_updater(zig, target):
-    triple, ext, extra = modcore.UPDATER_TARGETS[target]
+    triple, ext, extra = parts.UPDATER_TARGETS[target]
     out = mod_dir() / f"{MOD_ID}-updater{ext}"
     out.parent.mkdir(parents=True, exist_ok=True)
-    run(modcore.updater_command(zig, out, triple, extra, PRODUCT))
+    run(parts.updater_command(zig, out, triple, extra, NAMES))
     for junk in mod_dir().glob("*.pdb"):
         junk.unlink()
     if target == "linux":
-        (mod_dir() / f"{MOD_ID}-updater.sh").write_bytes(modcore.UPDATER_SH.read_bytes().replace(b"\r\n", b"\n"))
+        (mod_dir() / f"{MOD_ID}-updater.sh").write_bytes((SDK / "parts" / "updater" / "updater.sh").read_bytes().replace(b"\r\n", b"\n"))
 
 
 def write_manifest():
     # RUNTIME: the manifest GoldenEye 007 XBLA PC reads. Fit it to the runtime's format (mod.json, mod.toml, ...).
-    manifest = {"title": MOD_NAME, "version": version(), "has_plugin": True, "api": 1, "hooks": "hooks.txt"}
+    # "id" is the updater's: it takes a package for another mod by it
+    manifest = {"id": MOD_ID, "title": MOD_NAME, "version": version(), "has_plugin": True, "api": 1, "hooks": "hooks.txt"}
     (mod_dir() / "mod.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     hooks = HERE / "hooks.txt"
     if hooks.exists():
@@ -139,30 +223,52 @@ def copy_package():
 
 
 def package():
+    """The zip, with the Unix modes that Linux needs."""
     zpath = BUILD / f"{MOD_ID}-mod-{version()}.zip"
+    runs = {f"{MOD_ID}-updater", f"{MOD_ID}-updater.sh"}
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(mod_dir().rglob("*")):
             if f.is_file():
-                z.write(f, f.relative_to(BUILD / "mods").as_posix())
+                info = zipfile.ZipInfo.from_file(f, f.relative_to(BUILD / "mods").as_posix())
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3
+                info.external_attr = (0o100000 | (0o755 if f.name in runs or f.suffix == ".so" else 0o644)) << 16
+                z.writestr(info, f.read_bytes())
     print("packaged", zpath)
     return zpath
 
 
 def test(zig):
-    """The plugin's tests, for this machine: tests/test_plugin.c with the mod's sources and the mod core's."""
+    """The plugin's tests, for this machine: tests/test_plugin.c with the mod's sources, then tests/online.py."""
     target = "windows" if sys.platform == "win32" else "linux"
-    plat, libs = modcore.PLAT[target]
-    out = BUILD / "tests" / ("test_plugin.exe" if target == "windows" else "test_plugin")
+    exe = ".exe" if target == "windows" else ""
+    core, libs = core_sources(target)
+    out = BUILD / "tests" / f"test_plugin{exe}"
     out.parent.mkdir(parents=True, exist_ok=True)
     tests = [HERE / "tests" / "test_plugin.c"]
     mine = [SRC / s for s in SOURCES if s != "plugin.c"]   # plugin.c needs the runtime: tests fake what it calls
     juice = build_juice(zig, "native", target, False)
-    cmd = [zig, "cc", *WARN, *INCLUDE, *PRODUCT, f'-D{ENV}_VERSION="{version()}"', "-o", out, *tests, *mine,
-           *[modcore.SRC / s for s in modcore.SOURCES + plat], *juice]
+    cmd = [zig, "cc", *WARN, *INCLUDE, *PRODUCT, f'-D{ENV}_VERSION="{version()}"', "-o", out, *tests, *mine, *core, *juice]
     if target == "linux":
         cmd += ["-D_GNU_SOURCE=", "-lpthread", "-ldl"]
     run(cmd + libs + JUICE_LIBS[target])
-    run([out])
+    # never the real Infinity, a browser, nor the accounts of whoever runs this
+    away = {f"INFINITY_{n}": "http://127.0.0.1:9" for n in ("IDENTITY", "BEHOLDER", "RECORDS")}
+    subprocess.run([str(out)], check=True, env=dict(os.environ, NPLN_NO_BROWSER="1", INFINITY_NO_BROWSER="1", INFINITY_ACCOUNTS_DIR=str(out.parent), **away))
+
+    # The whole mod with the real library, on this mod's server and a whole Infinity on this computer
+    player = BUILD / "tests" / f"player{exe}"
+    plat, plat_libs = modcore.PLAT[target]
+    run([zig, "cc", *WARN, *INCLUDE, *(["-D_GNU_SOURCE="] if target == "linux" else []), "-o", player, HERE / "tests" / "player.c",
+         *[modcore.SRC / s for s in plat], *plat_libs, *(["-lws2_32"] if target == "windows" else [])])
+    plugin = build(zig, target, False, BUILD / "tests" / "mod" / "plugin")
+    library = build_library(zig, target)
+    cargo(["build", "-p", "infinity-dev"], SDK, zig)
+    cargo(["build", "-p", "spyagentmp-server"], ROOT / "rust", zig)
+    builds = ROOT / "rust" / "target" / "debug"
+    sys.path.insert(0, str(HERE / "tests"))
+    import online
+    online.run(player, plugin, library, builds / f"server{exe}", builds / f"infinity-dev{exe}", CORE_DIR / "tests" / "fake_seat.py", SDK / "parts" / "tests")
 
 
 def main():
@@ -181,8 +287,10 @@ def main():
     if mod_dir().exists():
         shutil.rmtree(mod_dir())
     for t in (["windows", "linux"] if a.target == "all" else [a.target]):
-        build(zig, t, a.debug)
+        build(zig, t, a.debug, mod_dir() / "plugin")
         build_updater(zig, t)
+        shutil.copy2(build_library(zig, t), mod_dir() / LIBRARY[t][1])
+    library_licenses(mod_dir() / "infinity-licenses.txt")
     write_manifest()
     copy_package()
     if a.package:

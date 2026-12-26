@@ -10,6 +10,12 @@ keep it there. The server prints it at start and with `server --version`.
 
 - `npln/` is NobodyPlaysLonelyNow (https://github.com/InfinityMP/NobodyPlaysLonelyNow), a git submodule, under its own
   notice.
+- `infinity-sdk/` is the Infinity SDK (https://github.com/InfinityMP/infinity-sdk), a git submodule, under its own
+  licenses. The mod and its updater have its `parts` in them (MIT), with the QR Code generator library (MIT,
+  https://www.nayuki.io/page/qr-code-generator-library), and its library lies beside the mod (`infinity.dll`,
+  `libinfinity.so`); `infinity-licenses.txt` in the mod's folder has the licenses of everything in it.
+- `native/src/net.c` and `own.c` are adapted from MTFRecompMP (https://github.com/InfinityMP/MTFRecompMP), and
+  `nx_json.c` is NobodyPlaysLonelyNow's, both under the GNU AGPL, version 3 or later.
 - The server is built with npln-protocol (https://github.com/anarqz/npln-protocol), Infinity's Identity
   (https://github.com/InfinityMP/identity) and the Infinity SDK (https://github.com/InfinityMP/infinity-sdk), each under
   its own license, at the commits in `rust/Cargo.lock`.

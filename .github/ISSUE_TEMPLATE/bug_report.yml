@@ -1,0 +1,36 @@
+name: Bug report
+description: Something in SpyAgentMP doesn't work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: The game makes the file with the logs for you. Help & Options > Online Settings > Online > Report a bug.
+  - type: input
+    id: version
+    attributes:
+      label: Version of SpyAgentMP
+      description: Help & Options > Online Settings > Online > About SpyAgentMP
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: System
+      placeholder: Windows 11, Linux, Steam Deck
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: time
+    attributes:
+      label: When was it? (your local time)
+  - type: textarea
+    id: logs
+    attributes:
+      label: The report's file
+      description: Drag the .zip here. It has no PIN and no password in it, but anybody can read what you attach.
