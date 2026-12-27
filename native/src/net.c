@@ -72,6 +72,7 @@ int net_post_text(void (*job)(void *), const char *text) {
 // ---- what there is to say
 static PlatLock g_lock = PLAT_LOCK_INIT;   // everything below
 static char g_note[256], g_pass_why[256], g_pass_for[256], g_invited_by[32];
+static char g_follow[256];                 // where a friend plays, until the server list was looked at
 static NetServer g_servers[NET_SERVERS];
 static int g_nservers, g_list_failed, g_waiting;
 static atomic_int g_measuring;
@@ -211,6 +212,18 @@ static void measure(void *arg) {   // how far the servers are
     atomic_store(&g_measuring, 0);
 }
 
+static void follow_job(void *address);
+
+// Whom the player follows plays there. Not taken: failed, the list can't be read; else it isn't in the list.
+static void not_followed(const char *base, int failed) {
+    char shown[128], text[256];
+    snprintf(shown, sizeof shown, "%.120s", base);
+    snprintf(text, sizeof text, failed ? mod_tr("spyagentmp.server.unchecked", "Your friend plays on %s, but the server list can't be read to check it. Try again later.")
+                                       : mod_tr("spyagentmp.server.unlisted", "Your friend plays on %s, which isn't in the server list. If you trust it, type it under Server."), shown);
+    net_note_set(text);
+    mod_log("server: %s is not followed: %s", own_kind(base), failed ? "no server list" : "not in the server list");
+}
+
 static void on_listings(Infinity *inf, const InfinityEvent *e) {
     static InfinityListing all[NET_SERVERS];
     static NetServer fresh[NET_SERVERS];
@@ -236,12 +249,19 @@ static void on_listings(Infinity *inf, const InfinityEvent *e) {
         g_nservers = k;
         qsort(g_servers, (size_t)k, sizeof g_servers[0], nearer);
     }
+    char to[sizeof g_follow];
+    int listed = 0;
+    memcpy(to, g_follow, sizeof to);
+    g_follow[0] = 0;
+    for (int i = 0; i < g_nservers; i++) listed |= !strcmp(g_servers[i].address, to);
     plat_unlock(&g_lock);
     if (e->error) mod_log("infinity: the server list can't be read: %s", e->text);
+    if (to[0] && listed && !e->error) net_post_text(follow_job, to);
+    else if (to[0]) not_followed(to, e->error != 0);
     if (k && !atomic_exchange(&g_measuring, 1) && !plat_thread_start(measure, NULL)) atomic_store(&g_measuring, 0);
 }
 
-static void choose_job(void *address) {
+static void choose(const char *address, int follows) {
     char base[256], here[256];
     SeatApiStatus st;
     memset(&st, 0, sizeof st);
@@ -274,9 +294,35 @@ static void choose_job(void *address) {
     mod_log("server: %s (%s) is chosen", own_kind(base), st.name);
     mod_follow_name();
     syslink_wake();
+    if (!follows || !strcmp(here, base)) return;
+    char text[256];
+    snprintf(text, sizeof text, mod_tr("spyagentmp.server.moved", "You play on %s now."), st.name[0] ? st.name : base);
+    net_note_set(text);
+}
+static void choose_job(void *address) { choose(address, 0); }
+static void follow_job(void *address) { choose(address, 1); }
+
+void net_choose(const char *address) {
+    plat_lock(&g_lock);
+    g_follow[0] = 0;   // the last word counts
+    plat_unlock(&g_lock);
+    net_post_text(choose_job, address);
 }
 
-void net_choose(const char *address) { net_post_text(choose_job, address); }
+// INFINITY_EV_PLAY: a friend's or an inviter's client named this address, or whoever started the game. It is anybody's, so
+// it is taken only when Infinity lists it: on_listings goes on.
+static void follow(Infinity *inf, const char *address) {
+    char base[256], here[256];
+    own_server(here, sizeof here);
+    if (!seatapi_base(address, base, sizeof base) || !strcmp(here, base)) {
+        net_choose(address);   // which says so
+        return;
+    }
+    plat_lock(&g_lock);
+    snprintf(g_follow, sizeof g_follow, "%s", base);
+    plat_unlock(&g_lock);
+    infinity_browse(inf);   // the list, at most ten seconds old
+}
 
 // ---- what Infinity tells
 static void on_event(Infinity *inf, const InfinityEvent *e) {
@@ -306,7 +352,7 @@ static void on_event(Infinity *inf, const InfinityEvent *e) {
         syslink_wake();
         break;
     case INFINITY_EV_PLAY:
-        if (e->text[0]) net_choose(e->text);
+        if (e->text[0]) follow(inf, e->text);
         else mod_log("infinity: asked to play in a room, which this game has none of");
         break;
     case INFINITY_EV_ASKED:

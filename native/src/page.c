@@ -156,9 +156,11 @@ static int question(Build *b, const char *id, const char *text, const char *yes)
     return pressed(y) ? 1 : pressed(n) ? -1 : 0;
 }
 
-static void note_rows(Build *b, int most) {
-    char note[256];
-    if (net_note(note, sizeof note)) add_wrapped(b, GE_ROW_WARN, note, 0, most);
+static char g_seen[256];   // the note that was shown last
+static int note_rows(Build *b, int most) {   // returns how many
+    const int before = b->n;
+    if (net_note(g_seen, sizeof g_seen)) add_wrapped(b, GE_ROW_WARN, g_seen, 0, most);
+    return b->n - before;
 }
 
 // The table of infinity_load.h is each source file's own. Between hold() and net_release() Infinity stays open.
@@ -214,6 +216,7 @@ static int infinity_rows(Build *b, int opened) {
     InfinityAccount a = {.size = sizeof a};
     infinity_account(inf, &a);
     infinity_page(inf, &ui);
+    if (a.state == INFINITY_ACCOUNT_HELD) say(b, GE_ROW_INFO, mod_tr("spyagentmp.infinity.held", "Signing out and in again may help."));
     net_release();
     return a.state == INFINITY_SIGN_IN_OPEN || a.state == INFINITY_CHOOSE_NAME;
 }
@@ -336,7 +339,6 @@ static void server_shown(char *out, size_t cap) {   // the name of the one in us
 }
 
 static void server_rows(Build *b) {
-    enum { MOST = 5 };
     static NetServer list[NET_SERVERS];
     static char typed[256];
     char base[256], name[64];
@@ -346,8 +348,8 @@ static void server_rows(Build *b) {
     server_shown(name, sizeof name);
     add(b, GE_ROW_HEADER, mod_tr("spyagentmp.server.title", "Server"), NULL, 0);
     add(b, GE_ROW_INFO, name, mod_tr("spyagentmp.server.used", "in use"), 0);
-    note_rows(b, 3);
-    const int n = net_servers(list, NET_SERVERS, &failed), rows = list_window(n, MOST);
+    const int note = note_rows(b, 5), most = note > 3 ? 8 - note : 5;
+    const int n = net_servers(list, NET_SERVERS, &failed), rows = list_window(n, most);
     if (!n) say(b, GE_ROW_INFO, failed || net_missing() ? mod_tr("spyagentmp.server.list_failed", "The server list can't be read right now.")
                                                         : mod_tr("spyagentmp.server.looking", "Looking for servers..."));
     for (int i = g_from; i < g_from + rows; i++) {
@@ -359,7 +361,7 @@ static void server_rows(Build *b) {
         if (!strcmp(list[i].address, base)) add(b, GE_ROW_INFO, label, value, 0);
         else if (act_row(b, label, value, list[i].address)) net_choose(list[i].address);
     }
-    more_row(b, n, MOST);
+    more_row(b, n, most);
     if (field_row(b, "server.address", mod_tr("spyagentmp.server.address", "Address"), typed, (int)sizeof typed, GE_FIELD_ADDRESS, TEXT_MAX - 1) && typed[0]) net_choose(typed);
     if (back_row(b, "server.back")) show(VIEW_MAIN);
 }
@@ -432,7 +434,6 @@ static int entries(Infinity *inf, const char *own, const Entry **out) {
 }
 
 static void friends_rows(Build *b, Infinity *inf, const char *own) {
-    enum { MOST = 7 };
     static char wanted[SEATAPI_NAME_MAX + 1];
     const Entry *all = NULL;
     add(b, GE_ROW_HEADER, mod_tr("spyagentmp.fr.title", "Friends"), NULL, 0);
@@ -440,9 +441,9 @@ static void friends_rows(Build *b, Infinity *inf, const char *own) {
     if (n < 0) {
         say(b, GE_ROW_INFO, mod_tr("spyagentmp.fr.sign_in", "Sign in first."));
     } else {
-        note_rows(b, 2);
+        const int note = note_rows(b, 5), most = note > 2 ? 9 - note : 7;
         if (!n) add(b, GE_ROW_INFO, mod_tr("spyagentmp.fr.none", "No friends yet."), NULL, 0);
-        const int rows = list_window(n, MOST);
+        const int rows = list_window(n, most);
         for (int i = g_from; i < g_from + rows; i++) {
             char id[128];
             snprintf(id, sizeof id, "fr.%u.%s.%s", (unsigned)(all[i].kind == ONE_INVITE), all[i].name, all[i].kind == ONE_INVITE ? all[i].id : "");
@@ -451,7 +452,7 @@ static void friends_rows(Build *b, Infinity *inf, const char *own) {
                 show(VIEW_ONE);
             }
         }
-        more_row(b, n, MOST);
+        more_row(b, n, most);
         if (field_row(b, "fr.add", mod_tr("spyagentmp.fr.add", "Add a friend"), wanted, (int)sizeof wanted, 0, SEATAPI_NAME_MAX) && wanted[0]) {
             if (own) own_friend(own, wanted, 1);
             else if (infinity_friend_add(inf, wanted) < 0) net_note_set(mod_tr("spyagentmp.own.name_rule", "3 to 16 letters, digits, _ or -."));
@@ -700,7 +701,8 @@ static void main_rows(Build *b, int opened) {
     if (own) own_rows(b, base, opened);
     else alone = infinity_rows(b, opened);
     if (!alone) {
-        note_rows(b, 3);
+        const int room = b->max - b->n - 4;   // beside the four rows below
+        note_rows(b, room > 5 ? 5 : room < 3 ? 3 : room);
         const int waits = own ? 0 : net_waiting(from, sizeof from);
         value[0] = 0;
         if (from[0]) snprintf(value, sizeof value, mod_tr("spyagentmp.fr.from", "%s invites you"), from);
@@ -726,7 +728,12 @@ static int page_rows(void *user, GePluginRow *out, int max) {
     const uint64_t now = plat_ms();
     const int opened = g_last_build == 0 || now - g_last_build > 1000;
     g_last_build = now;
-    if (opened && g_view != VIEW_MATCHES) show(VIEW_MAIN);
+    if (opened && g_view != VIEW_MATCHES) {
+        char note[256];
+        const int news = net_note(note, sizeof note) && strcmp(note, g_seen);   // since the page was closed, or as the game started
+        show(VIEW_MAIN);
+        if (news) net_note_set(note);
+    }
     switch (g_view) {
     case VIEW_MATCHES: matches_rows(&b); break;
     case VIEW_SERVERS: server_rows(&b); break;

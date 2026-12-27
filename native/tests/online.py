@@ -103,6 +103,44 @@ class SlowNo(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Lists(http.server.BaseHTTPRequestHandler):
+    """The network's Beholder, with this server list."""
+    servers = None   # the addresses in it; None: it can't be read
+
+    def do_GET(self):
+        self.answer(None)
+
+    def do_POST(self):
+        self.answer(self.rfile.read(int(self.headers.get("content-length") or 0)))
+
+    do_PUT = do_POST
+    do_DELETE = do_GET
+
+    def answer(self, body):
+        if self.path.split("?")[0].endswith("/listings"):
+            status, said = 503, b"{}"
+            if Lists.servers is not None:
+                status, said = 200, json.dumps({"kind": "server", "items": [
+                    {"id": f"S{n}", "name": f"Listed {n}", "region": "test", "version": "1", "players": 0, "capacity": 50, "endpoint": at,
+                     "official": False, "meta": {}} for n, at in enumerate(Lists.servers)]}).encode()
+        else:
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length", "connection")}
+            q = urllib.request.Request("http://127.0.0.1:7462" + self.path, body, headers, method=self.command)
+            try:
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q, timeout=40) as r:
+                    status, said = r.status, r.read()
+            except urllib.error.HTTPError as e:
+                status, said = e.code, e.read()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(said)))
+        self.end_headers()
+        self.wfile.write(said)
+
+    def log_message(self, *args):
+        pass
+
+
 def until(what, true, seconds=30):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -155,6 +193,13 @@ class Player:
                 return rows
             time.sleep(0.2)
         raise RuntimeError(f"{self.name}: the page never shows {text!r}, but {rows}")
+
+    def says(self, text, seconds=30):
+        """The same for a text that takes several rows."""
+        until(f"{self.name}: {text}", lambda: text in " ".join(label for _, label, _ in self.rows()), seconds)
+
+    def server(self):
+        return re.search(r"^server=(.*)$", (self.folder / "settings.ini").read_text(encoding="utf-8"), re.M)[1]
 
     def press(self, label):
         self.shows(label)
@@ -243,13 +288,14 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             assert "beholder_url" not in toml, "it would announce itself"
             (data / "test.toml").write_text(toml, encoding="utf-8")
 
-        def play(name, server=SEAT, account=None, plugin=plugin, **settings):
-            """account: whose Infinity accounts this player has; "new": nobody's."""
+        def play(name, server=SEAT, account=None, plugin=plugin, more=None, **settings):
+            """account: whose Infinity accounts this player has; "new": nobody's. more: of the environment."""
             folder = tmp / f"player-{len(players)}-{name}"
             folder.mkdir()
             (folder / "settings.ini").write_text("".join(f"{k}={v}\n" for k, v in {"server": server, **settings}.items()), encoding="utf-8")
             theirs = dict(env, INFINITY_IDENTITY=IDENTITY, INFINITY_BEHOLDER="http://127.0.0.1:7462", INFINITY_RECORDS="http://127.0.0.1:7464",
                           INFINITY_ACCOUNTS_DIR=str(tmp / "infinity-dev" / (account or name).lower()) if account != "new" else str(folder / "accounts"))
+            theirs.update(more or {})
             if account == "new":
                 (folder / "accounts").mkdir()
             p = Player(name, [player_exe, plugin, mod, folder], theirs, folder)
@@ -260,6 +306,9 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
         def seated(server=SEAT):
             return ask(server + "/seat/v1/status")[1].get("seated")
 
+        lists = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Lists)
+        threading.Thread(target=lists.serve_forever, daemon=True).start()
+        listed = {"INFINITY_BEHOLDER": f"http://127.0.0.1:{lists.server_address[1]}"}
         try:
             network = start("network", [dev_exe, "servers", GAME], stdin=subprocess.PIPE)
             answers(IDENTITY + "/", network)
@@ -275,12 +324,12 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             answers(SEAT + "/seat/v1/status", serve[0])
 
             print("Infinity accounts, the server from the settings, as the Launcher writes it:")
-            ann, bob = play("Ann"), play("Bob", "http://127.0.0.1:9", identity=IDENTITY)   # Bob's server is gone
+            ann, bob = play("Ann"), play("Bob", "http://127.0.0.1:9", more=listed, identity=IDENTITY)   # Bob's server is gone
             for p in (ann, bob):
                 p.wait("^name " + p.name)
             ann.wait("^state 1 ")
             print("  Bob's server is gone:", bob.wait("^state 0 (?!Connecting).")[8:])
-            # Ann asks Bob over, who follows
+            # Ann asks Bob over, who follows only to a server that Infinity lists
             ann.press("Friends")
             ann.press("Bob")
             ann.press("Invite to your server")
@@ -289,9 +338,22 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             bob.press("Friends")
             bob.press("Ann")
             bob.press("Join")
+            bob.says(f"Your friend plays on {SEAT}, but the server list can't be read")
+            Lists.servers = ["http://another.localhost:9"]
+            bob.press("Ann")
+            bob.press("Join")
+            bob.says(f"Your friend plays on {SEAT}, which isn't in the server list. If you trust it, type it under Server.")
+            time.sleep(2)
+            assert bob.server() == "http://127.0.0.1:9" and seated() == 1, "Bob followed to a server that isn't listed"
+            Lists.servers.append(SEAT)
+            time.sleep(10)   # for so long the list is not read again
+            bob.press("Ann")
+            bob.press("Join")
             bob.wait("^state 1 ")
+            bob.says("You play on Test server now.")
+            assert bob.server() == SEAT
             bob.press("Back")
-            print("  Ann invited Bob, who joined Ann's server from the Friends page")
+            print("  Ann invited Bob, who joined Ann's server from the Friends page once Infinity listed it")
             match(ann, bob, "this version")
             # friends: Bob is there and online, and Ann can ask Bob over
             ann.press("Friends")
@@ -351,6 +413,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             tell("ban Cid")
             cid, new = play("Cid"), play("new", account="new")
             print("  banned by Infinity:", cid.wait("^state 0 (?!Connecting).", 0, 40)[8:])
+            cid.shows("Signing out and in again may help.")
             print("  nobody signed in:", new.wait("^state 0 .*Sign in", 0, 40)[8:])
             new.press("Sign in")
             new.shows("Cancel")
@@ -379,7 +442,13 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             new.wait("^name Nia")
             new.wait("^state 1 ")
             print("  signed in on the page with Discord's stand-in: Nia is seated")
-            for p in (cid, new):
+            # started to play on a server that isn't listed (any more): stays where they were
+            moe = play("Moe", account="Dan", more=dict(listed, INFINITY_PLAY="http://elsewhere.localhost:7999"))
+            moe.wait("^state 1 ")
+            moe.says("Your friend plays on http://elsewhere.localhost:7999, which isn't in the server list.")
+            assert moe.server() == SEAT
+            print("  started with a server that isn't listed: Moe is told, and plays on the one from before")
+            for p in (cid, new, moe):
                 p.end()
 
             print("a server with accounts of its own:")
@@ -499,6 +568,8 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
                 print(f"---- {p.name}\n" + "\n".join(p.lines[-60:]))
             raise
         finally:
+            lists.shutdown()
+            lists.server_close()
             for p in reversed(started):
                 if p.poll() is None:
                     p.kill()
