@@ -75,9 +75,11 @@ static char g_note[256], g_pass_why[256], g_pass_for[256], g_invited_by[32];
 static int g_note_kept;
 static char g_follow[256];                 // where a friend plays, until the server list was looked at,
 static uint64_t g_follow_from;             // since when
+static uint64_t g_follow_again;            // when the list is asked for once more; 0: it is on its way
 static NetServer g_servers[NET_SERVERS];
-static int g_nservers, g_list_failed, g_waiting;
-static atomic_int g_measuring;
+static int g_nservers, g_list, g_waiting;       // g_list: NET_LIST_*
+static char g_silent[256];                 // the server in use, when it doesn't answer
+static atomic_int g_measuring, g_everyone;   // g_everyone: a page shows the list, so how far each server is
 
 int net_note(char *text, size_t cap) {
     plat_lock(&g_lock);
@@ -188,23 +190,76 @@ int net_servers(NetServer *out, int cap, int *failed) {
     plat_lock(&g_lock);
     const int n = g_nservers < cap ? g_nservers : cap;
     memcpy(out, g_servers, (size_t)n * sizeof *out);
-    if (failed) *failed = g_list_failed;
+    if (failed) *failed = g_list == NET_LIST_FAILED;
     plat_unlock(&g_lock);
     return n;
 }
 
+int net_list(int *officials) {
+    plat_lock(&g_lock);
+    const int r = g_list;
+    *officials = 0;
+    for (int i = 0; i < g_nservers; i++) *officials += g_servers[i].official != 0;
+    plat_unlock(&g_lock);
+    return r;
+}
+
+int net_listed(const char *base) {
+    int r = -1;
+    plat_lock(&g_lock);
+    for (int i = 0; i < g_nservers && r < 0; i++)
+        if (!strcmp(g_servers[i].address, base)) r = g_servers[i].official != 0;
+    plat_unlock(&g_lock);
+    return r;
+}
+
+uint32_t net_later(uint32_t ms) {
+    uint32_t by = 0;
+    plat_random(&by, sizeof by);
+    return ms + by % (ms / 4 + 1);
+}
+
 void net_look(void) {
+    atomic_store(&g_everyone, 1);
+    net_browse();
+}
+
+void net_browse(void) {
     Infinity *inf = net_hold();
     if (!inf) return;
     infinity_browse(inf);
     net_release();
 }
 
+void net_silent(const char *base) {
+    plat_lock(&g_lock);
+    snprintf(g_silent, sizeof g_silent, "%s", base);
+    plat_unlock(&g_lock);
+    net_browse();   // on_listings goes on
+}
+
+#ifdef SPYMP_TESTING
+void net_test_list(const char *const *servers) {   // address, "1" for an official one, ..., NULL
+    g_list = NET_LIST_READ, g_nservers = 0;
+    for (; servers[0]; servers += 2, g_nservers++) {
+        snprintf(g_servers[g_nservers].address, sizeof g_servers[0].address, "%s", servers[0]);
+        g_servers[g_nservers].official = servers[1][0] == '1';
+    }
+}
+#endif
+
+static void pick_job(void *arg);
+
 static void measure(void *arg) {   // how far the servers are
     (void)arg;
     static NetServer s[NET_SERVERS];
     const int n = net_servers(s, NET_SERVERS, NULL);
+    int officials = 1;
     for (int i = 0; i < n && i < 20 && !atomic_load(&g_stop); i++) {
+        if (officials && !s[i].official) {   // those were the first
+            officials = 0, net_post(pick_job, NULL);
+            if (!atomic_exchange(&g_everyone, 0)) break;
+        }
         int ms = -1;
         for (int k = 0; k < 2; k++)   // the first one connects
             if (seatapi_ping(s[i].address, 1500, &ms).status / 100 != 2) {
@@ -219,6 +274,7 @@ static void measure(void *arg) {   // how far the servers are
     plat_lock(&g_lock);   // in order once, at the end: the rows of the page don't jump about
     qsort(g_servers, (size_t)g_nservers, sizeof g_servers[0], nearer);
     plat_unlock(&g_lock);
+    if (officials) net_post(pick_job, NULL);
     atomic_store(&g_measuring, 0);
 }
 
@@ -251,7 +307,7 @@ static void on_listings(Infinity *inf, const InfinityEvent *e) {
         k++;
     }
     plat_lock(&g_lock);
-    g_list_failed = e->error != 0;
+    g_list = e->error ? NET_LIST_FAILED : NET_LIST_READ;
     if (!e->error) {
         for (int i = 0; i < k; i++)
             for (int j = 0; j < g_nservers; j++)
@@ -263,7 +319,10 @@ static void on_listings(Infinity *inf, const InfinityEvent *e) {
     char to[sizeof g_follow];
     int listed = 0;
     memcpy(to, g_follow, sizeof to);
-    g_follow[0] = 0;
+    // right after the start the network may not be there yet: the list is asked for again for a little while
+    enum { A_LITTLE = 10000, AGAIN = 2000 };
+    if (to[0] && e->error && plat_ms() - g_follow_from < A_LITTLE) to[0] = 0, g_follow_again = plat_ms() + AGAIN;
+    else g_follow[0] = 0;
     for (int i = 0; i < g_nservers; i++) listed |= !strcmp(g_servers[i].address, to);
     plat_unlock(&g_lock);
     if (e->error) mod_log("infinity: the server list can't be read: %s", e->text);
@@ -272,80 +331,125 @@ static void on_listings(Infinity *inf, const InfinityEvent *e) {
     if (k && !atomic_exchange(&g_measuring, 1) && !plat_thread_start(measure, NULL)) atomic_store(&g_measuring, 0);
 }
 
-static void choose(const char *address, int follows) {
+// How a server is chosen. By the mod itself: the first one, or in place of one that is gone. That fails in silence.
+enum { LISTED, TYPED, FOLLOWS, FIRST, INSTEAD };
+
+static int choose(const char *address, int how) {   // 1: it is the one in use now
+    const int quiet = how == FIRST || how == INSTEAD;
     char base[256], here[256];
     SeatApiStatus st;
     memset(&st, 0, sizeof st);
     if (!seatapi_base(address, base, sizeof base)) {
-        net_note_set(mod_tr("spyagentmp.server.bad", "That isn't a server address."));
-        return;
+        if (!quiet) net_note_set(mod_tr("spyagentmp.server.bad", "That isn't a server address."));
+        return 0;
     }
     own_server(here, sizeof here);
     SyslinkView v;
     syslink_view(&v);
     if (!strcmp(here, base) && v.state == SYSLINK_READY) {
-        net_note_set(mod_tr("spyagentmp.server.here", "You are on that server already: look in Multiplayer, Infinity."));
-        return;
+        if (!quiet) net_note_set(mod_tr("spyagentmp.server.here", "You are on that server already: look in Multiplayer, Infinity."));
+        return 1;
     }
     if (v.room && strcmp(here, base)) {
         mod_log("server: %s is not taken during a match", own_kind(base));
-        net_note_set(mod_tr("spyagentmp.server.in_match", "You are in a match. Leave it first, then try again."));
-        return;
+        if (!quiet) net_note_set(mod_tr("spyagentmp.server.in_match", "You are in a match. Leave it first, then try again."));
+        return 0;
     }
     SeatApiResult r = seatapi_status(base, &st);
     free(st.lobby_ca);
     if (r.status != 200 || !st.lobby[0]) {
         mod_log("server: %s is not taken (%d %s)", own_kind(base), r.status, r.code);
-        net_note_set(r.status ? mod_tr("spyagentmp.server.not_ours", "That server isn't one for this game.")
-                              : mod_tr("spyagentmp.server.offline", "No server answers there."));
-        return;
+        if (!quiet) net_note_set(r.status ? mod_tr("spyagentmp.server.not_ours", "That server isn't one for this game.")
+                                          : mod_tr("spyagentmp.server.offline", "No server answers there."));
+        return 0;
     }
-    net_note_set(NULL);
-    own_select(base, st.identity);
+    if (!quiet) net_note_set(NULL);
+    own_select(base, st.identity, how == TYPED);
     mod_log("server: %s (%s) is chosen", own_kind(base), st.name);
     mod_follow_name();
     syslink_wake();
-    if (!follows || !strcmp(here, base)) return;
+    if ((how != FOLLOWS && how != INSTEAD) || !strcmp(here, base)) return 1;
     char text[256];
     snprintf(text, sizeof text, mod_tr("spyagentmp.server.moved", "You play on %s now."), st.name[0] ? st.name : base);
     net_note_set(text);
+    return 1;
 }
-static void choose_job(void *address) { choose(address, 0); }
-static void follow_job(void *address) { choose(address, 1); }
+static void choose_job(void *address) { choose(address, LISTED); }
+static void typed_job(void *address) { choose(address, TYPED); }
+static void follow_job(void *address) { choose(address, FOLLOWS); }
 
-void net_choose(const char *address) {
+void net_choose(const char *address, int typed) {
     plat_lock(&g_lock);
     g_follow[0] = 0;   // the last word counts
     plat_unlock(&g_lock);
-    net_post_text(choose_job, address);
+    net_post_text(typed ? typed_job : choose_job, address);
+}
+
+static int answers(const char *base) {
+    SeatApiStatus st;
+    memset(&st, 0, sizeof st);
+    const SeatApiResult r = seatapi_status(base, &st);
+    free(st.lobby_ca);
+    return r.status == 200;
+}
+
+// The list was read, and its official servers are measured. Whoever has no server yet gets the nearest official one that
+// answers; and so does whoever has one that is neither in the list nor answers, unless it is to stay (own_chosen).
+static void pick_job(void *arg) {
+    (void)arg;
+    static NetServer s[NET_SERVERS];   // the worker's only
+    char here[256];
+    own_server(here, sizeof here);
+    const int chosen = own_chosen(), listed = here[0] ? net_listed(here) : -1, n = net_servers(s, NET_SERVERS, NULL);
+    plat_lock(&g_lock);
+    const int follows = g_follow[0] != 0, was_silent = here[0] && !strcmp(g_silent, here);
+    plat_unlock(&g_lock);
+    const int silent = was_silent && !answers(here);   // it may be back since
+    const int wanted = chosen == OWN_NOT_CHOSEN ? listed != 1 || silent : chosen == OWN_BY_LIST && listed < 0 && silent;
+    int taken = 0;
+    if (wanted && !follows)
+        for (int i = 0; i < n && i < 5 && s[i].official && !taken && !atomic_load(&g_stop); i++)
+            if (!silent || strcmp(s[i].address, here)) taken = choose(s[i].address, chosen == OWN_NOT_CHOSEN ? FIRST : INSTEAD);
+    // the next start may be without the list
+    own_server(here, sizeof here);
+    char was[256];
+    const int known = mod_setting("official", was, sizeof was) && net_listed(was) == 1;
+    if (here[0] && net_listed(here) == 1) {
+        if (own_remember(here)) syslink_wake();
+    }
+    else if (!known && n && s[0].official) own_remember(s[0].address), syslink_wake();
 }
 
 // INFINITY_EV_PLAY: a friend's or an inviter's client named this address, or whoever started the game. It is anybody's, so
-// it is taken only when Infinity lists it (on_listings goes on), or when it is the official server.
+// it is taken only when Infinity lists it (on_listings goes on).
 static void follow(Infinity *inf, const char *address) {
     char base[256], here[256];
     own_server(here, sizeof here);
     if (!seatapi_base(address, base, sizeof base) || !strcmp(here, base)) {
-        net_choose(address);   // which says so
+        plat_lock(&g_lock);
+        g_follow[0] = 0;   // the last word counts
+        plat_unlock(&g_lock);
+        net_post_text(follow_job, address);   // which says so
         return;
     }
-    const int official = own_official(base);
     plat_lock(&g_lock);
-    snprintf(g_follow, sizeof g_follow, "%s", official ? "" : base);
-    g_follow_from = plat_ms();
+    snprintf(g_follow, sizeof g_follow, "%s", base);
+    g_follow_from = plat_ms(), g_follow_again = 0;
     plat_unlock(&g_lock);
-    if (official) net_post_text(follow_job, base);   // known without the list
-    else infinity_browse(inf);   // the list, at most ten seconds old
+    infinity_browse(inf);   // the list, at most ten seconds old
 }
 
-// A list that never comes: nobody is moved minutes later.
-static void follow_ends(void) {
+// A list that never comes: nobody is moved minutes later. One that could not be read: again.
+static void follow_ends(Infinity *inf) {
     enum { MOST = 30000 };
     char to[sizeof g_follow] = "";
     plat_lock(&g_lock);
     if (g_follow[0] && plat_ms() - g_follow_from > MOST) memcpy(to, g_follow, sizeof to), g_follow[0] = 0;
+    const int again = g_follow[0] && g_follow_again && plat_ms() >= g_follow_again;
+    if (again) g_follow_again = 0;
     plat_unlock(&g_lock);
     if (to[0]) not_followed(to, 1);
+    if (again) infinity_browse(inf);
 }
 
 // ---- what Infinity tells
@@ -394,7 +498,7 @@ static void events(void *arg) {
             on_event(inf, &e);
             e.size = sizeof e;
         }
-        follow_ends();
+        follow_ends(inf);
         plat_sleep_ms(50);
     }
 }
@@ -429,6 +533,7 @@ void net_start(void) {
         atomic_store(&g_missing, 1);
         return;
     }
+    infinity_browse(inf);   // which server is the official one, and whether the one in use is still listed
     atomic_store(&g_inf, inf);
     g_events = plat_thread_new(events, inf);
 }

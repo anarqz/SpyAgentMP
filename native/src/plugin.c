@@ -87,7 +87,6 @@ GE_PLUGIN_EXPORT int ge_plugin_init(const GePluginApi *api, uint32_t api_version
     // (a bug report takes the logs that have this line, page.c)
     mod_log("SpyAgentMP " SPYMP_VERSION " on GoldenEye %s (build %.16s), instance %d", mod_game_version(),
             api->game_build ? api->game_build : "?", api->instance);
-    own_start();
     net_start();
     mod_follow_name();
     spymp_page_start();

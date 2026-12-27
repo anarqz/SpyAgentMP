@@ -1,4 +1,5 @@
-## SpyAgentMP's official server (`server seat server.toml` and `server lobby server.toml`), on the Infinity VM.
+## A SpyAgentMP server in Infinity's list (`server seat server.toml` and `server lobby server.toml`). The names and addresses
+## here are examples: put yours in their place.
 ## Copy to /opt/spyagentmp/server.toml; paths are relative to this file. Keys: `server keygen` (made on first start too).
 ##
 ## Ports (open them in both firewalls):
@@ -11,13 +12,13 @@
 ## Voice and Pia NAT are off: GoldenEye uses neither.
 
 [server]
-name = "Infinity Official"
+name = "Example Server"
 bind = "0.0.0.0:8925"
 
 [seats]
 capacity = 100
 bind = "0.0.0.0:7002"
-lobby_endpoint = "216.238.102.237:8925"
+lobby_endpoint = "203.0.113.10:8925"
 lobby_tokens_file = "keys/lobby-tokens.txt"
 
 [registry]
@@ -33,7 +34,7 @@ public_keys = []                 # "k1:<public key>" as `server keygen` prints i
 
 [lobby]
 host = "0.0.0.0"
-public_host = "216.238.102.237"
+public_host = "203.0.113.10"
 npln_port = 8925
 gamesync_port = 8926
 turn_port = 3480
@@ -52,16 +53,15 @@ cert = "keys/lobby-cert.pem"
 key = "keys/lobby-key.pem"
 
 [identity]
-url = "https://id.anarqz.dev"            # the tokens' issuer: stays on anarqz.dev (the mods key saved accounts by it)
+url = "https://id.example.net"           # the tokens' issuer: keep it as it is (the mods key saved accounts by it)
 internal_url = "http://127.0.0.1:7999"
-# Tokens are addressed to [announce] endpoint; these are this server's other addresses, which older mods (and, until
-# the endpoint moves, SpyAgentMP 2.3.0+) still address them to. Before the endpoint moved to infinitymp.dev:
-# also_accept = ["https://spyagentmp.infinitymp.dev", "http://216.238.102.237:7002"]
-also_accept = ["https://spyagentmp.anarqz.dev", "http://216.238.102.237:7002"]
+# Tokens are addressed to [announce] endpoint; these are this server's other addresses, such as the ones it had before,
+# which players who saved them still address them to.
+also_accept = ["https://old.example.net", "http://203.0.113.10:7002"]
 
 [announce]
-beholder_url = "https://beholder.infinitymp.dev"   # the same Beholder as beholder.anarqz.dev
+beholder_url = "https://beholder.example.net"
 # Caddy serves it on 443 (deploy/docker/Caddyfile): the seat API, and /syslink/* to the matches on 7003.
-endpoint = "https://spyagentmp.infinitymp.dev"
-name = "Infinity Official"
+endpoint = "https://play.example.net"
+name = "Example Server"
 key_file = "keys/beholder-ed25519.key"   # a NEW key, this server's own; its listing id goes into official_keys

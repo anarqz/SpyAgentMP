@@ -26,6 +26,7 @@ import zipfile
 GAME = "spyagentmp"
 SEAT = "http://spyagentmp.localhost:7470"   # a name, as Infinity lists no server at an address like 127.0.0.1
 OWN = "http://127.0.0.1:7480"               # a server with accounts of its own
+GONE = "http://away.localhost:9"            # nobody answers there
 IDENTITY = "http://127.0.0.1:7461"
 
 
@@ -57,12 +58,13 @@ def sign_in_on_the_web(code, who):
     web.open(f"{IDENTITY}/discord/confirm", urllib.parse.urlencode([("form", form), *ticks]).encode(), timeout=20).read()
 
 
-def signed_in(server, name, pin):
+def signed_in(server, name, pin, key=None):
     """The settings of 2.3.x after a sign-in with a server's own account: what is in use, and what is kept for the server."""
-    key = 1469598103934665603
-    for c in server.lower().encode():
-        key = ((key ^ c) * 1099511628211) % 2**64
-    key = f"{key:016x}"
+    if not key:
+        key = 1469598103934665603
+        for c in server.lower().encode():
+            key = ((key ^ c) * 1099511628211) % 2**64
+        key = f"{key:016x}"
     return {"pin_name": name, "pin": pin, "consent18": "1", "acct.list": key, f"acct.{key}.server": server, f"acct.{key}.name": name,
             f"acct.{key}.pin": pin, f"acct.{key}.consent": "1"}
 
@@ -106,6 +108,8 @@ class SlowNo(http.server.BaseHTTPRequestHandler):
 class Lists(http.server.BaseHTTPRequestHandler):
     """The network's Beholder, with this server list."""
     servers = None   # the addresses in it; None: it can't be read
+    official = ()    # which of them are official
+    asked = 0        # how often anybody asked this one itself, as a server called count.localhost
 
     def do_GET(self):
         self.answer(None)
@@ -117,12 +121,15 @@ class Lists(http.server.BaseHTTPRequestHandler):
     do_DELETE = do_GET
 
     def answer(self, body):
-        if self.path.split("?")[0].endswith("/listings"):
+        if self.headers.get("host", "").startswith("count."):
+            Lists.asked += 1
+            status, said = 503, b"{}"
+        elif self.path.split("?")[0].endswith("/listings"):
             status, said = 503, b"{}"
             if Lists.servers is not None:
                 status, said = 200, json.dumps({"kind": "server", "items": [
                     {"id": f"S{n}", "name": f"Listed {n}", "region": "test", "version": "1", "players": 0, "capacity": 50, "endpoint": at,
-                     "official": False, "meta": {}} for n, at in enumerate(Lists.servers)]}).encode()
+                     "official": at in Lists.official, "meta": {}} for n, at in enumerate(Lists.servers)]}).encode()
         else:
             headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length", "connection")}
             q = urllib.request.Request("http://127.0.0.1:7462" + self.path, body, headers, method=self.command)
@@ -200,6 +207,10 @@ class Player:
 
     def server(self):
         return re.search(r"^server=(.*)$", (self.folder / "settings.ini").read_text(encoding="utf-8"), re.M)[1]
+
+    def kept(self, key):
+        at = re.search(rf"^{re.escape(key)}=(.*)$", (self.folder / "settings.ini").read_text(encoding="utf-8"), re.M)
+        return at[1] if at else ""
 
     def press(self, label):
         self.shows(label)
@@ -292,7 +303,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             """account: whose Infinity accounts this player has; "new": nobody's. more: of the environment."""
             folder = tmp / f"player-{len(players)}-{name}"
             folder.mkdir()
-            (folder / "settings.ini").write_text("".join(f"{k}={v}\n" for k, v in {"server": server, **settings}.items()), encoding="utf-8")
+            (folder / "settings.ini").write_text("".join(f"{k}={v}\n" for k, v in {"server": server or "", **settings}.items()), encoding="utf-8")
             theirs = dict(env, INFINITY_IDENTITY=IDENTITY, INFINITY_BEHOLDER="http://127.0.0.1:7462", INFINITY_RECORDS="http://127.0.0.1:7464",
                           INFINITY_ACCOUNTS_DIR=str(tmp / "infinity-dev" / (account or name).lower()) if account != "new" else str(folder / "accounts"))
             theirs.update(more or {})
@@ -349,8 +360,8 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             time.sleep(10)   # for so long the list is not read again
             bob.press("Ann")
             bob.press("Join")
-            bob.wait("^state 1 ")
             bob.says("You play on Test server now.")
+            bob.wait("^state 1 ")
             assert bob.server() == SEAT
             bob.press("Back")
             print("  Ann invited Bob, who joined Ann's server from the Friends page once Infinity listed it")
@@ -457,13 +468,55 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             print("  started with a server that isn't listed: Moe is told, and plays on the one from before")
             for p in (cid, new, moe):
                 p.end()
-            if b"SPYMP_TEST_OFFICIAL" in plugin.read_bytes():   # (a released one knows only the real one)
-                eve = play("Eve", "http://127.0.0.1:9", more=dict(INFINITY_BEHOLDER="http://127.0.0.1:9", INFINITY_PLAY=SEAT, SPYMP_TEST_OFFICIAL=SEAT))
-                eve.wait("^state 1 ")
-                eve.says("You play on Test server now.")
-                assert eve.server() == SEAT
+
+            print("which server, by Infinity's list alone:")
+            Lists.servers = None
+            eve = play("Eve", None, more=listed)
+            print("  no server yet, and no list:", eve.wait("^state 3 .*list|^state 0 .*list", 0, 40)[8:])
+            eve.press("Server")
+            eve.shows("None yet")
+            Lists.servers = ["http://another.localhost:9"]
+            print("  a list without an official one:", eve.wait("^state 0 There is no official server", 0, 40)[8:])
+            Lists.servers += ["http://spyagentmp.localhost:9", SEAT]
+            Lists.official = ("http://spyagentmp.localhost:9", SEAT)
+            eve.wait("^state 1 ", 0, 90)
+            assert eve.server() == SEAT and eve.kept("official") == SEAT
+            eve.end()
+            print("  the official one that answers is taken by itself")
+            dark = dict(listed, INFINITY_BEHOLDER="http://127.0.0.1:9")
+            eve = play("Eve", None, more=dark, official=SEAT)
+            eve.wait("^state 1 ")
+            eve.end()
+            print("  a start without the list: the one from before")
+            eve = play("Eve", GONE, more=listed)   # as a version before 2.4.2 left it
+            eve.wait("^state 1 ", 0, 60)
+            eve.says("You play on Test server now.")
+            assert eve.server() == SEAT
+            eve.end()
+            print("  a saved server that is gone from the list and doesn't answer: the official one takes its place")
+            Lists.servers = [*Lists.servers, f"http://count.localhost:{lists.server_address[1]}"]
+            Lists.asked = 0
+            for how, at, by in (("typed by the player", GONE, dict(server_by="typed " + GONE)), ("written by a launcher", GONE, dict(server_by="list " + SEAT)),
+                                ("on the player's own network, and nobody noted who chose it", "http://127.0.0.1:9", {})):
+                eve = play("Eve", at, more=listed, **by)
+                eve.wait("no status", 0, 40)
+                n = len(eve.lines)
+                eve.wait("no status", n + 1, 40)
+                time.sleep(3)
+                assert eve.server() == at, how
                 eve.end()
-                print("  the official server is followed though the list can't be read")
+                print(f"  the same, {how}: it stays")
+            assert not Lists.asked, "a community server was asked, and not by the page"
+            Lists.servers, k = None, Lists.servers
+            eve = play("Eve", GONE, more=dict(listed, INFINITY_PLAY=SEAT), server_by="typed " + GONE)
+            eve.wait("the server list can't be read")
+            time.sleep(3)
+            assert not any("is not followed" in x for x in eve.lines), "refused while the list is on its way"
+            Lists.servers = k
+            eve.wait("^state 1 ")
+            assert eve.server() == SEAT
+            eve.end()
+            print("  started with a server, and the list comes late: followed")
 
             print("a server with accounts of its own:")
             mine = tmp / "own"
@@ -519,6 +572,21 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             for p in (luz, rafa):
                 p.end()
             until("every seat is given back", lambda: seated(OWN) == 0)
+            # the official server has accounts of its own, kept under the key of its first address: found under its new name,
+            # and nobody else gets that PIN
+            old, new_name = "b707203be6a38717", OWN.replace("127.0.0.1", "spyagentmp.localhost")
+            Lists.servers, Lists.official = [new_name], ()
+            rafa = play("Rafa", new_name, "new", more=listed, **signed_in(GONE, "Rafa", made["pin"], old))
+            rafa.wait("^state 0 .*Sign in", 0, 40)
+            assert not any("is seated" in x or "seat join" in x for x in rafa.lines), "a PIN went to a server that isn't official"
+            rafa.end()
+            Lists.official = (new_name,)
+            rafa = play("Rafa", GONE, "new", more=listed, **signed_in(GONE, "Rafa", made["pin"], old))
+            rafa.wait("Rafa is seated on the official server", 0, 60)
+            assert rafa.server() == new_name and rafa.kept(f"acct.{old}.pin") == made["pin"] == rafa.kept("pin")
+            assert not any(made["pin"] in x for x in rafa.lines if not x.startswith("row ")), "the PIN is in the log"
+            rafa.end()
+            print("  the official server has another name: its gamertag and PIN are found")
             # an account in the settings that never signed in: whose PIN it is can't be known, so the player is asked
             uma = play("Uma", OWN, "new", pin_name="Rafa", pin=made["pin"], consent18="1")
             uma.wait("^state 0 .*Sign in", 0, 40)

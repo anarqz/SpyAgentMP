@@ -37,9 +37,17 @@ typedef struct NetServer {
     int ms;                             // how far: -1 not known
 } NetServer;
 enum { NET_SERVERS = 60 };
+void net_browse(void);                  // the list, for the mod itself: of its servers only the official ones are asked
+uint32_t net_later(uint32_t ms);        // when to try again: that, and up to a quarter more, so that not all do it at once
 void net_look(void);                    // the page shows the list: read it again now and then
 int net_servers(NetServer *out, int cap, int *failed);   // official ones first, then the nearest
-void net_choose(const char *address);   // the player wants to play there: looks at the server, then takes it
+void net_choose(const char *address, int typed);   // the player wants to play there: looks at the server, then takes it
+int net_listed(const char *base);       // -1: not in the list; 1: its official server, as the list says; else 0
+enum { NET_LIST_NONE /* yet */, NET_LIST_FAILED, NET_LIST_READ };
+int net_list(int *officials);           // how the list is, and how many official servers it has
+// The server in use didn't answer, more than once. When it is no longer in the list, and the player didn't type it, the
+// official one of the list takes its place.
+void net_silent(const char *base);
 
 // What the last question to the network or a server came to, for the page. 0: nothing to say.
 int net_note(char *text, size_t cap);
@@ -48,14 +56,18 @@ void net_note_set(const char *text);    // NULL: gone
 
 // ---- own.c: the server in use, and a server's own accounts. Both stay in the settings where 2.3.x kept them (server,
 // identity; acct.<key>.*, and pin_name, pin and consent18 for the account in use), so that version finds them again.
-// The base URL of the server in use into base: the player's, else the official one. 1: it keeps accounts of its own, as far
-// as is known (own_follow has what the server says).
+// The base URL of the server in use into base: the player's, else the official one that the list had last, else "": none
+// yet. 1: it keeps accounts of its own, as far as is known (own_follow has what the server says). 0 for no server.
 int own_server(char *base, size_t cap);
 const char *own_kind(const char *base); // how the log names a server: never by its address
-int own_official(const char *base);     // 1: the official server, which the mod knows by itself
-void own_start(void);                   // a server setting with an old address of the official server is rewritten
+int own_official(const char *base);     // 1: the list calls it official, or did when it was last in it
+int own_remember(const char *official);   // the list's official server, for a start without the list
+// How the server in use came to be that: nobody chose one; this mod took it from the list, or a version before 2.4.2 did or
+// the player typed it there; or it is to stay, as the player typed it or a launcher wrote it.
+enum { OWN_NOT_CHOSEN, OWN_BY_LIST, OWN_KEPT };
+int own_chosen(void);
 // server is the one in use from now on; identity: whose accounts it takes ("" its own).
-void own_select(const char *server, const char *identity);
+void own_select(const char *server, const char *identity, int typed);
 void own_follow(const char *server, const char *identity);   // the same, if server still is the one in use
 
 typedef struct OwnAccount {

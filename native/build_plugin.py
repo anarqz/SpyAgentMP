@@ -16,6 +16,7 @@ cargo-zigbuild (cargo install cargo-zigbuild) and rustup target add x86_64-unkno
 Lines marked RUNTIME: are where this file meets GoldenEye 007 XBLA PC's mod API; fit them to it.
 """
 import argparse
+import ipaddress
 import json
 import os
 import pathlib
@@ -48,12 +49,9 @@ APP_ID = "app_spyagentmp_9114f05477fc1bc8a6445008"
 MOD_NAME = "SpyAgentMP"
 MOD_REPO = "anarqz/SpyAgentMP"                # the updater's GitHub repo: its real name, not one that leads there
 ENV = "SPYMP"
-OFFICIAL_SERVER = "https://spyagentmp.infinitymp.dev"
-# The official server's old addresses, lowercase, the oldest first: a setting or a listing that names one is the
-# official server at OFFICIAL_SERVER (npln mod-core seatapi.h), and its own accounts stay under the first one's key.
-RETIRED_SERVERS = "http://216.238.102.237:7002,https://spyagentmp.anarqz.dev"
 NAMES = parts.defines(id=MOD_ID, name=MOD_NAME, repo=MOD_REPO, env=ENV)
-PRODUCT = [*modcore.product_defines(id=MOD_ID, game=GAME_ID, default_server=OFFICIAL_SERVER, retired_server=RETIRED_SERVERS),
+# (no default server: which one is the official one is Infinity's list's to say, and package() looks for any address)
+PRODUCT = [*modcore.product_defines(id=MOD_ID, game=GAME_ID),
            *NAMES, f'-D{ENV}_APP_ID="{APP_ID}"']
 
 # The mod's own sources (native/src). Add each new file here.
@@ -75,6 +73,10 @@ INCLUDE = ["-I", str(JUICE / "include"), "-DJUICE_STATIC", "-I", str(SRC), "-I",
 HOME = pathlib.Path.home()
 NO_FOLDERS = [f"-ffile-prefix-map={HOME}=~", f"-ffile-prefix-map={ROOT}={MOD_ID}"]
 A_USERS_FOLDER = re.compile(rb"(?i)[a-z]:[\\/]{1,2}users[\\/]{1,2}[\w.~-]+[\\/]|/(?:home|users)/[\w.-]+/")
+# Nor is a game server's address: Infinity's own two names are all there is of its network. (The compiler keeps the end of
+# id.infinitymp.dev as a text of its own in Infinity's library, which also has 1.1.1.1.)
+A_SERVER = re.compile(rb"(?i)([a-z0-9-]+(?:\.[a-z0-9-]+)*)\.(?:infinitymp|anarqz)\.dev|(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?![\d.])")
+NOT_GAME_SERVERS = {b"id", b"d", b"beholder"}
 # What is taken of the mod core: the seat server's client, and the system layer under it
 SEAT_CLIENT = {
     "windows": (["seatapi.c", "plat_win.c", "plat_http_win.c", "plat_secret_win.c"], ["-lws2_32", "-lwinhttp", "-lcrypt32"]),
@@ -236,11 +238,29 @@ def users_folder(data):
     return at[0].decode("ascii", "replace") if at else ""
 
 
+def game_server(data, library=False):
+    """The address of a server that these bytes have, as text or as Windows' wide text; "" when there is none. library:
+    they are Infinity's, where another text may stand right before the end of id.infinitymp.dev."""
+    wide = b"\n".join(m[0][::2] for m in re.finditer(rb"(?:[ -~]\0){7,}", data))
+    for m in [*A_SERVER.finditer(data), *A_SERVER.finditer(wide)]:
+        if m[1] and m[1].lower() not in NOT_GAME_SERVERS and not (library and m[1].endswith(b"d") and m.string[:m.start()][-3:] != b"://"):
+            return m[0].decode()
+        if m[2] and m[2] != b"1.1.1.1":
+            try:
+                if ipaddress.ip_address(m[2].decode()).is_global:
+                    return m[0].decode()
+            except ValueError:   # a number too large: no address
+                pass
+    return ""
+
+
 def package():
-    """The zip, with the Unix modes that Linux needs. None when a file of it has a path in a user's folder."""
+    """The zip, with the Unix modes that Linux needs. None when a file of it has a path in a user's folder, or a server's address."""
     for f in sorted(mod_dir().rglob("*")):
         if f.is_file() and (path := users_folder(f.read_bytes())):
             sys.exit(f"{f.relative_to(BUILD)} has a path in a user's folder, {path}: not packaged")
+        if f.is_file() and (server := game_server(f.read_bytes(), f.name in [name for _, name in LIBRARY.values()])):
+            sys.exit(f"{f.relative_to(BUILD)} has a server's address, {server}: not packaged")
     zpath = BUILD / f"{MOD_ID}-mod-{version()}.zip"
     runs = {f"{MOD_ID}-updater", f"{MOD_ID}-updater.sh"}
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
@@ -257,6 +277,12 @@ def package():
 
 def test(zig):
     """The plugin's tests, for this machine: tests/test_plugin.c with the mod's sources, then tests/online.py."""
+    for has, text in ((0, "https://id.infinitymp.dev https://beholder.anarqz.dev anarqz.dev 127.0.0.1 0.0.0.0 1.2.3"), (1, "x.infinitymp.dev"),
+                      (1, "http://8.8.8.8:7002"), (1, "https://Play.id.anarqz.dev/")):
+        for data in (text.encode(), b"\0\1" + text.encode("utf-16-le"), b"\1" + text.encode("utf-16-le")):
+            assert bool(game_server(data)) == bool(has), (text, data)
+    assert game_server(b"another textd.infinitymp.dev") and not game_server(b"another textd.infinitymp.dev", True)
+    assert game_server(b"https://world.infinitymp.dev", True)
     target = "windows" if sys.platform == "win32" else "linux"
     exe = ".exe" if target == "windows" else ""
     core, libs = core_sources(target)
@@ -265,7 +291,7 @@ def test(zig):
     tests = [HERE / "tests" / "test_plugin.c"]
     mine = [SRC / s for s in SOURCES if s != "plugin.c"]   # plugin.c needs the runtime: tests fake what it calls
     juice = build_juice(zig, "native", target, False)
-    cmd = [zig, "cc", *WARN, *INCLUDE, *PRODUCT, f'-D{ENV}_VERSION="{version()}"', "-o", out, *tests, *mine, *core, *juice]
+    cmd = [zig, "cc", *WARN, *INCLUDE, *PRODUCT, f"-D{ENV}_TESTING", f'-D{ENV}_VERSION="{version()}"', "-o", out, *tests, *mine, *core, *juice]
     if target == "linux":
         cmd += ["-D_GNU_SOURCE=", "-lpthread", "-ldl"]
     run(cmd + libs + JUICE_LIBS[target])

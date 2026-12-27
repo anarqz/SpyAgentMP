@@ -658,7 +658,7 @@ static void waiting(const char *text) {   // a refusal stays until the answer is
 }
 
 static void again_later(const SeatApiResult *r) {
-    g_seat.next = plat_ms() + (r->retry_after > 0 ? (uint64_t)r->retry_after * 1000 : g_seat.backoff);
+    g_seat.next = plat_ms() + (r->retry_after > 0 ? (uint64_t)r->retry_after * 1000 : net_later(g_seat.backoff));
     g_seat.backoff = g_seat.backoff * 2 > 120000 ? 120000 : g_seat.backoff * 2;
 }
 
@@ -670,6 +670,8 @@ static void look_at_server(const char *base) {
     free(st.lobby_ca);
     if (r.status != 200) {
         mod_log("syslink: %s: no status (%d %s)", own_kind(base), r.status, r.code);
+        const int gone = !r.status || r.status == 404 || r.status == 410 || r.status >= 500;
+        if (gone && g_seat.backoff > 5000) net_silent(base);   // for the second time
         refused(r.status ? mod_tr("spyagentmp.sl.no_server", "The server can't be used right now. Trying again...")
                          : mod_tr("spyagentmp.sl.e_offline", "The server does not answer."));
         again_later(&r);
@@ -687,6 +689,23 @@ static void look_at_server(const char *base) {
     if (has) waiting(mod_tr("spyagentmp.sl.seating", "Connecting to the server..."));
     mod_log("syslink: %s (%s), accounts %s, %s", own_kind(base), st.name, st.identity[0] ? "of an Identity service" : "of its own",
             has ? "with matches" : "without matches");
+}
+
+// There is no server yet: net.c takes the official one of the list, once it can be read.
+static void look_for_server(int in) {
+    int officials = 0;
+    const int list = net_list(&officials);
+    if (in) {   // (else signing in comes first)
+        if (list == NET_LIST_FAILED || net_missing()) refused(mod_tr("spyagentmp.sl.no_list", "The server list can't be read. Trying again..."));
+        else if (list == NET_LIST_READ && !officials)
+            refused(mod_tr("spyagentmp.sl.no_official", "There is no official server right now. Choose a server: Help & Options, Online Settings, Online."));
+        else set_note(SYSLINK_SEATING, "%s", mod_tr("spyagentmp.sl.looking", "Looking for a server..."));
+    }
+    if (plat_ms() < g_seat.next) return;
+    net_browse();
+    if (g_seat.backoff < 15000) g_seat.backoff = 15000;
+    g_seat.next = plat_ms() + net_later(g_seat.backoff);
+    g_seat.backoff = g_seat.backoff * 2 > 120000 ? 120000 : g_seat.backoff * 2;
 }
 
 // Asks for a seat. 0: not yet, and it is not the server's answer that r would hold.
@@ -832,7 +851,9 @@ static void ctl_thread(void *arg) {
         plat_lock_shared(&g_lock);
         const int served = g_service[0] != 0;
         plat_unlock_shared(&g_lock);
-        if (!g_seat.looked) {
+        if (!who.base[0]) {
+            look_for_server(in);
+        } else if (!g_seat.looked) {
             if (plat_ms() >= g_seat.next) {
                 look_at_server(who.base);
                 if (g_seat.looked) continue;   // whose accounts it takes may have changed who plays

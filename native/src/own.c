@@ -12,6 +12,8 @@
 #include "seatapi.h"
 #include "syslink.h"
 
+#include <inttypes.h>
+
 #include <ctype.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -26,45 +28,62 @@ static int same(const char *a, const char *b) {
     return *a == *b;
 }
 
-static void slot_key(const char *origin, const char *field, char *out, size_t cap) {
-    char official[256], first[256];
-    // the official server's own accounts stay under the key of its first address, as in 2.3.x
-    if (seatapi_base(SEATAPI_DEFAULT_SERVER, official, sizeof official) && same(origin, official)) {
-        seatapi_retired_first(first, sizeof first);
-        if (first[0]) origin = first;
-    }
-    uint64_t h = 1469598103934665603ull;   // FNV-1a, with 2.3.x's own offset
-    for (const char *p = origin; *p; p++) h = (h ^ (uint64_t)(unsigned char)tolower((unsigned char)*p)) * 1099511628211ull;
-    snprintf(out, cap, "acct.%016llx.%s", (unsigned long long)h, field);
-}
-static void slot_get(const char *origin, const char *field, char *out, size_t cap) {
-    char key[48];
-    slot_key(origin, field, key, sizeof key);
-    mod_setting(key, out, cap);
-}
-static void slot_put(const char *origin, const char *field, const char *value) {
-    char key[48], was[SEATAPI_PRIVACY_VERSION_MAX + 256];
-    slot_key(origin, field, key, sizeof key);
-    if ((value && *value) || mod_setting(key, was, sizeof was)) mod_setting_set(key, value);
+// A setting that is there already is not written again: each time is a write of the whole file.
+static void put(const char *key, const char *value) {
+    char was[300];
+    mod_setting(key, was, sizeof was);
+    if (strcmp(was, value ? value : "")) mod_setting_set(key, value);
 }
 
-static int slot_read(const char *origin, OwnAccount *a) {
+static void slot_get(uint64_t slot, const char *field, char *out, size_t cap) {
+    char key[48];
+    snprintf(key, sizeof key, "acct.%016" PRIx64 ".%s", slot, field);
+    mod_setting(key, out, cap);
+}
+static void slot_put(uint64_t slot, const char *field, const char *value) {
+    char key[48];
+    snprintf(key, sizeof key, "acct.%016" PRIx64 ".%s", slot, field);
+    put(key, value);
+}
+
+// Where the accounts of this place are: under the key of its address. But the official server's are under the key of the
+// first address it had, in every version up to 2.4.1: that one, whatever it is called now, unless they are of another
+// server that is in the list too. Those versions knew the official server by three addresses (here as finished keys).
+#define FIRST_OFFICIAL 0xb707203be6a38717ull
+static uint64_t key_of(const char *origin) {
+    uint64_t h = 1469598103934665603ull;   // FNV-1a, with 2.3.x's own offset
+    for (const char *p = origin; *p; p++) h = (h ^ (uint64_t)(unsigned char)tolower((unsigned char)*p)) * 1099511628211ull;
+    return h;
+}
+static uint64_t slot_of(const char *origin) {
+    const uint64_t h = key_of(origin);
+    char v[300];
+    slot_get(h, "name", v, sizeof v);
+    if (v[0]) return h;
+    slot_get(h, "server", v, sizeof v);
+    if (v[0]) return h;   // signed out here (own_forget)
+    slot_get(FIRST_OFFICIAL, "server", v, sizeof v);
+    if (v[0] && same(v, origin)) return FIRST_OFFICIAL;
+    const int listed = net_listed(origin), known = h == FIRST_OFFICIAL || h == 0xed82dfc3d5b89da8ull || h == 0x2366cfbe62b08c92ull;
+    if (!listed || (!known && !own_official(origin))) return h;
+    return listed > 0 && v[0] && net_listed(v) >= 0 ? h : FIRST_OFFICIAL;
+}
+
+static int slot_read(uint64_t slot, OwnAccount *a) {
     char consent[8];
     memset(a, 0, sizeof *a);
-    slot_get(origin, "name", a->name, sizeof a->name);
-    slot_get(origin, "pin", a->pin, sizeof a->pin);
-    slot_get(origin, "consent", consent, sizeof consent);
+    slot_get(slot, "name", a->name, sizeof a->name);
+    slot_get(slot, "pin", a->pin, sizeof a->pin);
+    slot_get(slot, "consent", consent, sizeof consent);
     a->consent = !strcmp(consent, "1");
     if (!seatapi_name_ok(a->name) || !seatapi_pin_ok(a->pin)) memset(a, 0, sizeof *a);
     return a->name[0] != 0;
 }
 // acct.list = "key,key,...": the settings can't be listed.
-static void list_set(const char *origin, int on) {
+static void list_set(uint64_t slot, int on) {
     enum { MOST = 16 };
-    char key[48], list[MOST * 17 + 1], next[sizeof list] = "";
-    slot_key(origin, "", key, sizeof key);
-    char *mine = key + 5;   // after "acct."
-    mine[16] = 0;
+    char mine[20], list[MOST * 17 + 1], next[sizeof list] = "";
+    snprintf(mine, sizeof mine, "%016" PRIx64, slot);
     size_t n = 0;
     int count = 0;
     mod_setting("acct.list", list, sizeof list);
@@ -81,13 +100,14 @@ static void list_set(const char *origin, int on) {
 static void slot_write(const char *origin, int identity, const OwnAccount *a) {
     char server[300];
     const int on = a->name[0] != 0;
-    list_set(origin, on);
+    const uint64_t slot = slot_of(origin);
+    list_set(slot, on);
     snprintf(server, sizeof server, "%s%s", origin, identity ? SEATAPI_IDENTITY_TAG : "");
-    slot_put(origin, "server", on ? server : NULL);
-    slot_put(origin, "name", a->name);
-    slot_put(origin, "pin", a->pin);
-    slot_put(origin, "consent", on ? (a->consent ? "1" : "0") : NULL);
-    if (!on) slot_put(origin, "discord", NULL), slot_put(origin, "privacy", NULL);
+    slot_put(slot, "server", on ? server : NULL);
+    slot_put(slot, "name", a->name);
+    slot_put(slot, "pin", a->pin);
+    slot_put(slot, "consent", on ? (a->consent ? "1" : "0") : NULL);
+    if (!on) slot_put(slot, "discord", NULL), slot_put(slot, "privacy", NULL);
 }
 
 // Where the account in use belongs to: 1, and its address. identity: it is no server's own.
@@ -130,7 +150,7 @@ int own_read(const char *server, OwnAccount *a) {
     memset(a, 0, sizeof *a);
     if (!seatapi_base(server, base, sizeof base)) return 0;
     plat_lock(&g_kept);
-    const int r = slot_read(base, a);
+    const int r = slot_read(slot_of(base), a);
     plat_unlock(&g_kept);
     return r;
 }
@@ -141,48 +161,102 @@ static void own_keep(const char *base, const OwnAccount *a) {
     plat_unlock(&g_kept);
 }
 
+// Signed out: this account goes from every slot where it would be found again, by this version or by one before: the
+// official server's from under its first key too. Another player's account there stays, and isn't signed in by itself.
 void own_forget(const char *server) {
     const OwnAccount none = {0};
-    own_keep(server, &none);
+    OwnAccount a, was;
+    plat_lock(&g_kept);
+    slot_read(slot_of(server), &was);
+    kept_write(server, &none);
+    if (slot_read(slot_of(server), &a)) {
+        if (same(a.name, was.name)) kept_write(server, &none);
+        else slot_put(key_of(server), "server", server);
+    }
+    plat_unlock(&g_kept);
+    memset(&a, 0, sizeof a), memset(&was, 0, sizeof was);
     mod_follow_name();
     syslink_wake();
 }
 
-// ---- the server in use
+// ---- the server in use: `server`, else the official one that the list had last, `official`. Beside them, new in 2.4.2:
+// `server_by` is "list <address>" or "typed <address>" for what this mod wrote as server (another address there is a
+// launcher's), and `own_accounts` the server in use when it said that it keeps accounts of its own.
+static int current(char *base, size_t cap) {
+    char v[256];
+    if (mod_setting("server", v, sizeof v) && seatapi_base(v, base, cap)) return 1;
+    if (!mod_setting("official", v, sizeof v) || !seatapi_base(v, base, cap)) base[0] = 0;
+    return 0;
+}
+
 int own_server(char *base, size_t cap) {
-    char v[256], identity[256];
+    char v[256];
+    OwnAccount a;
     plat_lock(&g_kept);
-    const int set = mod_setting("server", v, sizeof v) && seatapi_base(v, base, cap);
-    const int others = mod_setting("identity", identity, sizeof identity);
+    current(base, cap);
+    const int own = base[0] && !mod_setting("identity", v, sizeof v) &&
+                    ((mod_setting("own_accounts", v, sizeof v) && same(v, base)) || slot_read(slot_of(base), &a));
     plat_unlock(&g_kept);
-    char official[256];
-    if (!seatapi_base(SEATAPI_DEFAULT_SERVER, official, sizeof official)) official[0] = 0;
-    if (!set) snprintf(base, cap, "%s", official);
-    return !others && !same(base, official);
+    memset(&a, 0, sizeof a);
+    return own;
 }
 
 int own_official(const char *base) {
-    char official[256];
-#ifdef SPYMP_TESTING
-    if (plat_getenv("SPYMP_TEST_OFFICIAL", official, sizeof official)) return same(base, official);
-#endif
-    return seatapi_base(SEATAPI_DEFAULT_SERVER, official, sizeof official) && same(base, official);
+    char was[256];
+    const int listed = net_listed(base);
+    return listed < 0 ? mod_setting("official", was, sizeof was) && same(base, was) : listed;
 }
 
-const char *own_kind(const char *base) { return own_official(base) ? "the official server" : "a community server"; }
+const char *own_kind(const char *base) { return !base[0] ? "no server" : own_official(base) ? "the official server" : "a community server"; }
 
-void own_start(void) {
-    char v[256];
+int own_remember(const char *official) {   // 1: it was another one
+    char was[256];
     plat_lock(&g_kept);
-    if (mod_setting("server", v, sizeof v) && seatapi_retired(v)) {
-        mod_setting_set("server", SEATAPI_DEFAULT_SERVER);
-        mod_log("server: the official server has another address now: %s", SEATAPI_DEFAULT_SERVER);
+    const int news = !mod_setting("official", was, sizeof was) || !same(was, official);
+    put("official", official);
+    plat_unlock(&g_kept);
+    return news;
+}
+
+// An address of the player's own network, or of this PC. Infinity's list never has one, so nothing takes its place by
+// itself, not even when an earlier version didn't note who chose it.
+static int own_network(const char *base) {
+    char host[256];
+    const char *p = strstr(base, "://");
+    p = p ? p + 3 : base;
+    if (*p == '[') {
+        unsigned first = 0;
+        return !strncmp(p, "[::1]", 5) || (sscanf(p + 1, "%4x", &first) == 1 && ((first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80));
+    }
+    size_t n = 0;
+    for (; p[n] && !strchr(":/", p[n]) && n + 1 < sizeof host; n++) host[n] = (char)tolower((unsigned char)p[n]);
+    host[n] = 0;
+    if (!strchr(host, '.') || (n > 6 && !strcmp(host + n - 6, ".local"))) return 1;   // localhost too
+    unsigned a, b, c, d;
+    char more;
+    if (sscanf(host, "%3u.%3u.%3u.%3u%c", &a, &b, &c, &d, &more) != 4) return 0;
+    return a == 10 || a == 127 || (a == 172 && b / 16 == 1) || (a == 192 && b == 168) || (a == 169 && b == 254);
+}
+
+int own_chosen(void) {
+    char base[256], by[300];
+    plat_lock(&g_kept);
+    int r = !current(base, sizeof base) ? OWN_NOT_CHOSEN : own_network(base) ? OWN_KEPT : OWN_BY_LIST;
+    if (r && mod_setting("server_by", by, sizeof by)) {
+        const char *at = strchr(by, ' ');
+        if (!at || !same(at + 1, base) || !strncmp(by, "typed ", 6)) r = OWN_KEPT;
     }
     plat_unlock(&g_kept);
+    return r;
+}
+static void chosen_by(const char *base, int typed) {
+    char by[300];
+    snprintf(by, sizeof by, "%s %s", typed ? "typed" : "list", base);
+    put("server_by", by);
 }
 
 static void kept_select(const char *server, const char *identity) {
-    char was[256] = "", now[256], base[256];
+    char was[256] = "", now[256], base[256], v[256];
     int was_identity = 0;
     if (!seatapi_base(server, base, sizeof base) || !seatapi_base(identity[0] ? identity : server, now, sizeof now)) return;
     const int to_identity = identity[0] && !same(now, base);   // a server that names itself keeps its own
@@ -193,11 +267,12 @@ static void kept_select(const char *server, const char *identity) {
         // an Infinity account is where `identity` says, which only a choice of the player's changes: 2.3.x finds it again
         if (had && was_identity && a.name[0] && by_hand()) slot_write(was, 1, &a);
         // what 2.3.x reads of the account in use is this place's from here on, or nobody's
-        slot_read(now, &kept);
+        const uint64_t slot = slot_of(now);
+        slot_read(slot, &kept);
         if (strcmp(kept.name, a.name) || strcmp(kept.pin, a.pin) || kept.consent != a.consent) {
             char discord[8];
             in_use_write(&kept);
-            slot_get(now, "discord", discord, sizeof discord);
+            slot_get(slot, "discord", discord, sizeof discord);
             mod_setting_set("pin_discord", discord);
         }
         memset(&a, 0, sizeof a), memset(&kept, 0, sizeof kept);
@@ -206,22 +281,32 @@ static void kept_select(const char *server, const char *identity) {
         mod_setting_set("identity", to_identity ? now : NULL);
         mod_setting_set("identity_name", NULL);
     }
+    if (!mod_setting("server", v, sizeof v)) chosen_by(base, 0);
+    put("own_accounts", to_identity ? NULL : base);
     mod_setting_set("server", base);
 }
 
-void own_select(const char *server, const char *identity) {
+void own_select(const char *server, const char *identity, int typed) {
+    char base[256];
+    char was[256];
+    if (!seatapi_base(server, base, sizeof base)) return;
     plat_lock(&g_kept);
+    const int new = !current(was, sizeof was) || !same(was, base);
     kept_select(server, identity);
+    if (new || typed) chosen_by(base, typed);   // else it stays whose choice it was
     plat_unlock(&g_kept);
 }
 
 void own_follow(const char *server, const char *identity) {
-    char v[256], base[256], theirs[256] = "", known[256] = "", now[256];
+    char base[256], theirs[256] = "", known[256] = "", now[256];
     if (identity[0] && (!seatapi_base(identity, theirs, sizeof theirs) || same(theirs, server))) theirs[0] = 0;
     plat_lock(&g_kept);
-    if (!mod_setting("server", v, sizeof v)) snprintf(v, sizeof v, "%s", SEATAPI_DEFAULT_SERVER);
+    current(base, sizeof base);
     if (mod_setting("identity", now, sizeof now)) seatapi_base(now, known, sizeof known);
-    if (seatapi_base(v, base, sizeof base) && same(base, server) && !same(known, theirs)) kept_select(server, theirs);
+    if (same(base, server)) {
+        if (!same(known, theirs)) kept_select(server, theirs);
+        put("own_accounts", theirs[0] ? NULL : base);
+    }
     plat_unlock(&g_kept);
 }
 
@@ -267,7 +352,7 @@ static void read_policy(const char *server) {
 void own_policy_changed(const char *server) {
     OwnAccount a;
     plat_lock(&g_kept);
-    if (slot_read(server, &a)) {
+    if (slot_read(slot_of(server), &a)) {
         a.consent = 0;
         kept_write(server, &a);
     }

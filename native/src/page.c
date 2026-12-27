@@ -335,7 +335,7 @@ static void server_shown(char *out, size_t cap) {   // the name of the one in us
     syslink_view(&v);
     own_server(base, sizeof base);
     const char *host = strstr(base, "://");
-    snprintf(out, cap, "%s", v.server[0] ? v.server : host ? host + 3 : base);
+    snprintf(out, cap, "%s", !base[0] ? mod_tr("spyagentmp.server.none", "None yet") : v.server[0] ? v.server : host ? host + 3 : base);
 }
 
 static void server_rows(Build *b) {
@@ -347,7 +347,7 @@ static void server_rows(Build *b) {
     own_server(base, sizeof base);
     server_shown(name, sizeof name);
     add(b, GE_ROW_HEADER, mod_tr("spyagentmp.server.title", "Server"), NULL, 0);
-    add(b, GE_ROW_INFO, name, mod_tr("spyagentmp.server.used", "in use"), 0);
+    add(b, GE_ROW_INFO, name, base[0] ? mod_tr("spyagentmp.server.used", "in use") : NULL, 0);
     const int note = note_rows(b, 5), most = note > 3 ? 8 - note : 5;
     const int n = net_servers(list, NET_SERVERS, &failed), rows = list_window(n, most);
     if (!n) say(b, GE_ROW_INFO, failed || net_missing() ? mod_tr("spyagentmp.server.list_failed", "The server list can't be read right now.")
@@ -359,10 +359,10 @@ static void server_rows(Build *b) {
         if (list[i].ms >= 0) snprintf(ms, sizeof ms, " %d ms", list[i].ms);
         snprintf(value, sizeof value, "%s%u/%u%s", list[i].official ? "* " : "", (unsigned)list[i].players, (unsigned)list[i].max_players, ms);
         if (!strcmp(list[i].address, base)) add(b, GE_ROW_INFO, label, value, 0);
-        else if (act_row(b, label, value, list[i].address)) net_choose(list[i].address);
+        else if (act_row(b, label, value, list[i].address)) net_choose(list[i].address, 0);
     }
     more_row(b, n, most);
-    if (field_row(b, "server.address", mod_tr("spyagentmp.server.address", "Address"), typed, (int)sizeof typed, GE_FIELD_ADDRESS, TEXT_MAX - 1) && typed[0]) net_choose(typed);
+    if (field_row(b, "server.address", mod_tr("spyagentmp.server.address", "Address"), typed, (int)sizeof typed, GE_FIELD_ADDRESS, TEXT_MAX - 1) && typed[0]) net_choose(typed, 1);
     if (back_row(b, "server.back")) show(VIEW_MAIN);
 }
 
