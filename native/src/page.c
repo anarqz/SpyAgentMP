@@ -358,7 +358,7 @@ static void server_rows(Build *b) {
         snprintf(label, sizeof label, "%.*s", (int)(strlen(name) > 20 ? whole(name, 20) : strlen(name)), name);
         if (list[i].ms >= 0) snprintf(ms, sizeof ms, " %d ms", list[i].ms);
         snprintf(value, sizeof value, "%s%u/%u%s", list[i].official ? "* " : "", (unsigned)list[i].players, (unsigned)list[i].max_players, ms);
-        if (!strcmp(list[i].address, base)) add(b, GE_ROW_INFO, label, value, 0);
+        if (!strcmp(list[i].address, base) && !own_standing_in()) add(b, GE_ROW_INFO, label, value, 0);
         else if (act_row(b, label, value, list[i].address)) net_choose(list[i].address, 0);
     }
     more_row(b, n, most);

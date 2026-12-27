@@ -239,6 +239,7 @@ void net_silent(const char *base) {
 }
 
 #ifdef SPYMP_TESTING
+int net_test_silent(void) { return g_silent[0] != 0; }
 void net_test_list(const char *const *servers) {   // address, "1" for an official one, ..., NULL
     g_list = NET_LIST_READ, g_nservers = 0;
     for (; servers[0]; servers += 2, g_nservers++) {
@@ -247,6 +248,12 @@ void net_test_list(const char *const *servers) {   // address, "1" for an offici
     }
 }
 #endif
+
+void net_answered(const char *base) {
+    plat_lock(&g_lock);
+    if (!strcmp(g_silent, base)) g_silent[0] = 0;
+    plat_unlock(&g_lock);
+}
 
 static void pick_job(void *arg);
 
@@ -291,6 +298,22 @@ static void not_followed(const char *base, int failed) {
     mod_log("server: %s is not followed: %s", own_kind(base), failed ? "no server list" : "not in the server list");
 }
 
+// Which server of the list this address means, "" none. A friend with an earlier version may name the official server by an
+// address that it had: it is the one that the list has now, when there is only one. (Called with g_lock.)
+static void listed_as(const char *base, char *out, size_t cap) {
+    const NetServer *only = NULL;
+    int officials = 0;
+    out[0] = 0;
+    for (int i = 0; i < g_nservers; i++) {
+        if (!strcmp(g_servers[i].address, base)) {
+            snprintf(out, cap, "%s", base);
+            return;
+        }
+        if (g_servers[i].official) only = &g_servers[i], officials++;
+    }
+    if (officials == 1 && own_older_official(base)) snprintf(out, cap, "%s", only->address);
+}
+
 static void on_listings(Infinity *inf, const InfinityEvent *e) {
     static InfinityListing all[NET_SERVERS];
     static NetServer fresh[NET_SERVERS];
@@ -316,26 +339,26 @@ static void on_listings(Infinity *inf, const InfinityEvent *e) {
         g_nservers = k;
         qsort(g_servers, (size_t)k, sizeof g_servers[0], nearer);
     }
-    char to[sizeof g_follow];
-    int listed = 0;
+    char to[sizeof g_follow], there[sizeof g_follow];
     memcpy(to, g_follow, sizeof to);
     // right after the start the network may not be there yet: the list is asked for again for a little while
     enum { A_LITTLE = 10000, AGAIN = 2000 };
     if (to[0] && e->error && plat_ms() - g_follow_from < A_LITTLE) to[0] = 0, g_follow_again = plat_ms() + AGAIN;
     else g_follow[0] = 0;
-    for (int i = 0; i < g_nservers; i++) listed |= !strcmp(g_servers[i].address, to);
+    listed_as(to, there, sizeof there);
     plat_unlock(&g_lock);
     if (e->error) mod_log("infinity: the server list can't be read: %s", e->text);
-    if (to[0] && listed && !e->error) net_post_text(follow_job, to);
+    if (to[0] && there[0] && !e->error) net_post_text(follow_job, there);
     else if (to[0]) not_followed(to, e->error != 0);
     if (k && !atomic_exchange(&g_measuring, 1) && !plat_thread_start(measure, NULL)) atomic_store(&g_measuring, 0);
 }
 
-// How a server is chosen. By the mod itself: the first one, or in place of one that is gone. That fails in silence.
-enum { LISTED, TYPED, FOLLOWS, FIRST, INSTEAD };
+// How a server is chosen. By the mod itself: the first one; in place of one that is gone, for good; or only while the game
+// runs. That fails in silence.
+enum { LISTED, TYPED, FOLLOWS, FIRST, INSTEAD, STANDS_IN };
 
 static int choose(const char *address, int how) {   // 1: it is the one in use now
-    const int quiet = how == FIRST || how == INSTEAD;
+    const int quiet = how >= FIRST;
     char base[256], here[256];
     SeatApiStatus st;
     memset(&st, 0, sizeof st);
@@ -346,7 +369,8 @@ static int choose(const char *address, int how) {   // 1: it is the one in use n
     own_server(here, sizeof here);
     SyslinkView v;
     syslink_view(&v);
-    if (!strcmp(here, base) && v.state == SYSLINK_READY) {
+    const int stays = own_standing_in() && how == FOLLOWS && !strcmp(here, base);   // a friend is there: no choice of a server
+    if (!strcmp(here, base) && v.state == SYSLINK_READY && (stays || !own_standing_in())) {
         if (!quiet) net_note_set(mod_tr("spyagentmp.server.here", "You are on that server already: look in Multiplayer, Infinity."));
         return 1;
     }
@@ -364,13 +388,15 @@ static int choose(const char *address, int how) {   // 1: it is the one in use n
         return 0;
     }
     if (!quiet) net_note_set(NULL);
-    own_select(base, st.identity, how == TYPED);
+    if (how == STANDS_IN) own_stand_in(base, st.identity);
+    else if (!stays) own_select(base, st.identity, quiet ? OWN_SAID_NOBODY : how == TYPED ? OWN_SAID_TYPED : OWN_SAID_LIST);
     mod_log("server: %s (%s) is chosen", own_kind(base), st.name);
     mod_follow_name();
     syslink_wake();
-    if ((how != FOLLOWS && how != INSTEAD) || !strcmp(here, base)) return 1;
+    if ((how != FOLLOWS && how != INSTEAD && how != STANDS_IN) || !strcmp(here, base)) return 1;
     char text[256];
-    snprintf(text, sizeof text, mod_tr("spyagentmp.server.moved", "You play on %s now."), st.name[0] ? st.name : base);
+    snprintf(text, sizeof text, how == STANDS_IN ? mod_tr("spyagentmp.server.stands_in", "Your server doesn't answer. You play on %s for now.")
+                                              : mod_tr("spyagentmp.server.moved", "You play on %s now."), st.name[0] ? st.name : base);
     net_note_set(text);
     return 1;
 }
@@ -394,7 +420,9 @@ static int answers(const char *base) {
 }
 
 // The list was read, and its official servers are measured. Whoever has no server yet gets the nearest official one that
-// answers; and so does whoever has one that is neither in the list nor answers, unless it is to stay (own_chosen).
+// answers. For whoever has one that is neither in the list nor answers, it stands in while the game runs: that server may
+// only be starting again. (For good, when nobody chose that one, or when it is the official server under an address that it
+// had before.) Not for one that is to stay (own_chosen).
 static void pick_job(void *arg) {
     (void)arg;
     static NetServer s[NET_SERVERS];   // the worker's only
@@ -404,12 +432,17 @@ static void pick_job(void *arg) {
     plat_lock(&g_lock);
     const int follows = g_follow[0] != 0, was_silent = here[0] && !strcmp(g_silent, here);
     plat_unlock(&g_lock);
+    qsort(s, (size_t)n, sizeof s[0], nearer);   // (the list itself is put in order when all are measured)
     const int silent = was_silent && !answers(here);   // it may be back since
-    const int wanted = chosen == OWN_NOT_CHOSEN ? listed != 1 || silent : chosen == OWN_BY_LIST && listed < 0 && silent;
+    const int wanted = chosen == OWN_NOT_CHOSEN ? listed != 1 || silent : chosen != OWN_KEPT && listed < 0 && silent;
+    int officials = 0;
+    net_list(&officials);
+    const int for_good = !own_standing_in() && (chosen == OWN_FIRST || (officials == 1 && own_older_official(here)));
+    const int how = chosen == OWN_NOT_CHOSEN ? FIRST : for_good ? INSTEAD : STANDS_IN;
     int taken = 0;
     if (wanted && !follows)
         for (int i = 0; i < n && i < 5 && s[i].official && !taken && !atomic_load(&g_stop); i++)
-            if (!silent || strcmp(s[i].address, here)) taken = choose(s[i].address, chosen == OWN_NOT_CHOSEN ? FIRST : INSTEAD);
+            if (!silent || strcmp(s[i].address, here)) taken = choose(s[i].address, how);
     // the next start may be without the list
     own_server(here, sizeof here);
     char was[256];

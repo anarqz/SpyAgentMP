@@ -6,14 +6,18 @@
   server list. So the official server can move without a new version of the mod.
 - If you never chose a server, you play on the nearest official one that answers. The mod remembers it for a start without
   the list. When there is no list and nothing to remember, the page says so, and the mod tries again by itself.
-- The server you have stays as long as it answers. When it doesn't, and isn't in the list any more, the official one takes
-  its place. A server that you typed yourself, or that a launcher set, always stays. So does one on your
-  own network. (Earlier versions didn't note which one you typed: if yours is another one, and off at that moment, you may
-  have to type it once more.)
+- The server you have stays yours. When it doesn't answer as you start the game, and isn't in the list any more, you play on
+  the official one for that time, the mod says so, and the next start asks your server first again. Only you change it, on
+  the page or by joining a friend. When the official server itself has a new address, the mod saves that.
+- A server that you typed yourself, that a launcher set, or that is on your own network is waited for instead: no other one
+  stands in for it. (Earlier versions didn't note who chose a server. One that you typed, or a launcher set, before this
+  version counts as one from the list until it is typed or set again.)
 - While servers are down, the mod asks for them less and less often, and asks community servers only when you look at the list.
-- Joining a friend works also right after the start, while the server list is still on its way.
+- Joining a friend works also right after the start, while the server list is still on its way. A friend with an
+  earlier version, for whom the official server still has its old address, is joined on the official server.
 - A gamertag and PIN that you have on the official server are found again when the server moves, and also when you go back
-  to an earlier version. When you sign out, they are forgotten under every address the server had.
+  to an earlier version. When you sign out, they are forgotten under every address the server had. (Not
+  while the list has the old address too, as a server of its own. But nobody is signed in with them by the mod itself.)
 - Server: unchanged.
 
 ## 2.4.1

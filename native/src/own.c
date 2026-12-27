@@ -55,17 +55,31 @@ static uint64_t key_of(const char *origin) {
     for (const char *p = origin; *p; p++) h = (h ^ (uint64_t)(unsigned char)tolower((unsigned char)*p)) * 1099511628211ull;
     return h;
 }
+int own_older_official(const char *base) {
+    const uint64_t key = key_of(base);
+#ifdef SPYMP_TESTING
+    if (key == 0x3f1cab850942dfffull) return 1;   // http://older.localhost:9
+#endif
+    return key == FIRST_OFFICIAL || key == 0xed82dfc3d5b89da8ull || key == 0x2366cfbe62b08c92ull;
+}
+static int signed_out(uint64_t slot) {   // the mark of own_forget: a server, and no name
+    char server[300], name[64];
+    slot_get(slot, "server", server, sizeof server);
+    slot_get(slot, "name", name, sizeof name);
+    return server[0] && !name[0];
+}
 static uint64_t slot_of(const char *origin) {
     const uint64_t h = key_of(origin);
     char v[300];
     slot_get(h, "name", v, sizeof v);
     if (v[0]) return h;
-    slot_get(h, "server", v, sizeof v);
-    if (v[0]) return h;   // signed out here (own_forget)
+    if (signed_out(h)) return h;
     slot_get(FIRST_OFFICIAL, "server", v, sizeof v);
     if (v[0] && same(v, origin)) return FIRST_OFFICIAL;
-    const int listed = net_listed(origin), known = h == FIRST_OFFICIAL || h == 0xed82dfc3d5b89da8ull || h == 0x2366cfbe62b08c92ull;
-    if (!listed || (!known && !own_official(origin))) return h;
+    const int listed = net_listed(origin);
+    if (!listed || (!own_older_official(origin) && !own_official(origin))) return h;
+    char was[256];
+    if (mod_setting("official", was, sizeof was) && signed_out(key_of(was))) return h;   // there, before the server moved
     return listed > 0 && v[0] && net_listed(v) >= 0 ? h : FIRST_OFFICIAL;
 }
 
@@ -162,17 +176,17 @@ static void own_keep(const char *base, const OwnAccount *a) {
 }
 
 // Signed out: this account goes from every slot where it would be found again, by this version or by one before: the
-// official server's from under its first key too. Another player's account there stays, and isn't signed in by itself.
+// official server's from under its first key too. What stays there is another player's, or that of a server which is in the
+// list too: a mark keeps it from being signed in by itself, also when that one leaves the list. Signing in ends that.
 void own_forget(const char *server) {
     const OwnAccount none = {0};
     OwnAccount a, was;
     plat_lock(&g_kept);
     slot_read(slot_of(server), &was);
     kept_write(server, &none);
-    if (slot_read(slot_of(server), &a)) {
-        if (same(a.name, was.name)) kept_write(server, &none);
-        else slot_put(key_of(server), "server", server);
-    }
+    if (slot_read(slot_of(server), &a) && same(a.name, was.name)) kept_write(server, &none);
+    if (key_of(server) != FIRST_OFFICIAL && slot_read(FIRST_OFFICIAL, &a) && net_listed(server) && (own_official(server) || own_older_official(server)))
+        slot_put(key_of(server), "server", server);
     plat_unlock(&g_kept);
     memset(&a, 0, sizeof a), memset(&was, 0, sizeof was);
     mod_follow_name();
@@ -180,10 +194,32 @@ void own_forget(const char *server) {
 }
 
 // ---- the server in use: `server`, else the official one that the list had last, `official`. Beside them, new in 2.4.2:
-// `server_by` is "list <address>" or "typed <address>" for what this mod wrote as server (another address there is a
-// launcher's), and `own_accounts` the server in use when it said that it keeps accounts of its own.
+// `server_by` is "list <address>", "typed <address>" or, when nobody chose it, "first <address>" for what this mod wrote as
+// server (another address there is a launcher's), and `own_accounts` the server in use when it said that it keeps accounts of
+// its own. While that server is gone another one may stand in, which no setting tells.
+static char g_stand_in[256], g_stand_in_identity[256];   // and whose accounts it takes, "" its own
+int own_standing_in(void) {
+    plat_lock(&g_kept);
+    const int r = g_stand_in[0] != 0;
+    plat_unlock(&g_kept);
+    return r;
+}
+static void stand_in_identity(const char *identity) {
+    if (!identity[0] || !seatapi_base(identity, g_stand_in_identity, sizeof g_stand_in_identity) || same(g_stand_in_identity, g_stand_in))
+        g_stand_in_identity[0] = 0;
+}
+void own_stand_in(const char *server, const char *identity) {
+    plat_lock(&g_kept);
+    if (!seatapi_base(server, g_stand_in, sizeof g_stand_in)) g_stand_in[0] = 0;
+    stand_in_identity(identity);
+    plat_unlock(&g_kept);
+}
 static int current(char *base, size_t cap) {
     char v[256];
+    if (g_stand_in[0]) {
+        snprintf(base, cap, "%s", g_stand_in);
+        return 1;
+    }
     if (mod_setting("server", v, sizeof v) && seatapi_base(v, base, cap)) return 1;
     if (!mod_setting("official", v, sizeof v) || !seatapi_base(v, base, cap)) base[0] = 0;
     return 0;
@@ -194,7 +230,7 @@ int own_server(char *base, size_t cap) {
     OwnAccount a;
     plat_lock(&g_kept);
     current(base, cap);
-    const int own = base[0] && !mod_setting("identity", v, sizeof v) &&
+    const int own = g_stand_in[0] ? !g_stand_in_identity[0] : base[0] && !mod_setting("identity", v, sizeof v) &&
                     ((mod_setting("own_accounts", v, sizeof v) && same(v, base)) || slot_read(slot_of(base), &a));
     plat_unlock(&g_kept);
     memset(&a, 0, sizeof a);
@@ -213,6 +249,9 @@ int own_remember(const char *official) {   // 1: it was another one
     char was[256];
     plat_lock(&g_kept);
     const int news = !mod_setting("official", was, sizeof was) || !same(was, official);
+    char name[64];
+    slot_get(key_of(official), "name", name, sizeof name);
+    if (news && was[0] && !name[0] && signed_out(key_of(was))) slot_put(key_of(official), "server", official);   // still nobody
     put("official", official);
     plat_unlock(&g_kept);
     return news;
@@ -242,16 +281,18 @@ int own_chosen(void) {
     char base[256], by[300];
     plat_lock(&g_kept);
     int r = !current(base, sizeof base) ? OWN_NOT_CHOSEN : own_network(base) ? OWN_KEPT : OWN_BY_LIST;
-    if (r && mod_setting("server_by", by, sizeof by)) {
+    if (g_stand_in[0]) r = OWN_BY_LIST;
+    else if (r && mod_setting("server_by", by, sizeof by)) {
         const char *at = strchr(by, ' ');
         if (!at || !same(at + 1, base) || !strncmp(by, "typed ", 6)) r = OWN_KEPT;
+        else if (r == OWN_BY_LIST && !strncmp(by, "first ", 6)) r = OWN_FIRST;
     }
     plat_unlock(&g_kept);
     return r;
 }
-static void chosen_by(const char *base, int typed) {
+static void chosen_by(const char *base, int how) {
     char by[300];
-    snprintf(by, sizeof by, "%s %s", typed ? "typed" : "list", base);
+    snprintf(by, sizeof by, "%s %s", how == OWN_SAID_TYPED ? "typed" : how == OWN_SAID_LIST ? "list" : "first", base);
     put("server_by", by);
 }
 
@@ -281,19 +322,20 @@ static void kept_select(const char *server, const char *identity) {
         mod_setting_set("identity", to_identity ? now : NULL);
         mod_setting_set("identity_name", NULL);
     }
-    if (!mod_setting("server", v, sizeof v)) chosen_by(base, 0);
+    if (!mod_setting("server", v, sizeof v)) chosen_by(base, OWN_SAID_NOBODY);
     put("own_accounts", to_identity ? NULL : base);
     mod_setting_set("server", base);
 }
 
-void own_select(const char *server, const char *identity, int typed) {
+void own_select(const char *server, const char *identity, int how) {
     char base[256];
     char was[256];
     if (!seatapi_base(server, base, sizeof base)) return;
     plat_lock(&g_kept);
+    g_stand_in[0] = 0;
     const int new = !current(was, sizeof was) || !same(was, base);
     kept_select(server, identity);
-    if (new || typed) chosen_by(base, typed);   // else it stays whose choice it was
+    if (new || how == OWN_SAID_TYPED) chosen_by(base, how);   // else it stays whose choice it was
     plat_unlock(&g_kept);
 }
 
@@ -303,7 +345,9 @@ void own_follow(const char *server, const char *identity) {
     plat_lock(&g_kept);
     current(base, sizeof base);
     if (mod_setting("identity", now, sizeof now)) seatapi_base(now, known, sizeof known);
-    if (same(base, server)) {
+    if (g_stand_in[0]) {
+        if (same(base, server)) stand_in_identity(theirs);
+    } else if (same(base, server)) {
         if (!same(known, theirs)) kept_select(server, theirs);
         put("own_accounts", theirs[0] ? NULL : base);
     }

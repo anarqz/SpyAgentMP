@@ -677,6 +677,7 @@ static void look_at_server(const char *base) {
         again_later(&r);
         return;
     }
+    net_answered(base);
     g_seat.looked = 1, g_seat.next = 0, g_seat.backoff = 5000;
     own_follow(base, st.identity);
     mod_follow_name();

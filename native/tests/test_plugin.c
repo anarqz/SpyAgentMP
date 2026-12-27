@@ -134,6 +134,7 @@ static void clean_text(void) {
     CHECK(!mod_clean_copy(from, to, NULL));   // there is none
 }
 
+int net_test_silent(void);   // net.c: a server in use didn't answer
 void net_test_list(const char *const *servers);   // net.c, in the tests: address, "1" for an official one, ...
 #define LIST(...) net_test_list((const char *const[]){__VA_ARGS__, NULL})
 #define OFFICIAL "https://official.example.net"
@@ -221,7 +222,7 @@ static void whose_choice(void) {
     CHECK(own_chosen() == OWN_KEPT);
     SET("official", OFFICIAL);
     own_follow(OFFICIAL, IDENTITY);                // nobody chose, and the server said whose accounts it takes
-    CHECK(own_chosen() == OWN_BY_LIST && !strcmp(setting("server"), OFFICIAL));
+    CHECK(own_chosen() == OWN_FIRST && !strcmp(setting("server"), OFFICIAL));
     // official is what the list says; without it, what it said last
     CHECK(own_official(OFFICIAL) && !own_official(OTHER));
     LIST(OFFICIAL, "0", OTHER, "1");
@@ -319,6 +320,70 @@ static void whose_pin(void) {
     net_test_list((const char *const[]){NULL});
 }
 
+// The player's server doesn't answer and another one stands in: no setting changes, and the next start is on the player's.
+static void stands_in(void) {
+    char base[256];
+    OwnAccount a;
+    LIST(OFFICIAL, "1", "https://own.example.net", "0");
+    SET("server", OTHER, "server_by", "list " OTHER, "pin_name", "Rafa", "pin", "222222", "consent18", "1", "own_accounts", OTHER, "acct.list", OTHER_KEY,
+        "acct." OTHER_KEY ".server", OTHER, "acct." OTHER_KEY ".name", "Rafa", "acct." OTHER_KEY ".pin", "222222", "acct." OTHER_KEY ".consent", "1");
+    for (int infinity = 0; infinity < 2; infinity++) {
+        own_stand_in(OFFICIAL, infinity ? IDENTITY : "");
+        CHECK(own_standing_in() && own_server(base, sizeof base) == !infinity && !strcmp(base, OFFICIAL) && own_chosen() == OWN_BY_LIST);
+        own_follow(OFFICIAL, infinity ? "" : IDENTITY);     // it says something else now
+        CHECK(own_server(base, sizeof base) == infinity && !strcmp(base, OFFICIAL));
+        CHECK(!own_read(OFFICIAL, &a) && !a.pin[0]);        // the PIN is for the server that is gone
+        own_follow(OTHER, IDENTITY);                        // a late answer of that one
+        own_forget(OFFICIAL);
+        CHECK(!strcmp(setting("server"), OTHER) && !strcmp(setting("server_by"), "list " OTHER) && !setting("identity")[0]);
+        CHECK(!strcmp(setting("pin"), "222222") && !strcmp(setting("own_accounts"), OTHER) && !strcmp(setting("acct." OTHER_KEY ".pin"), "222222"));
+        own_stand_in("", "");                               // the next start
+        CHECK(!own_standing_in() && own_server(base, sizeof base) == 1 && !strcmp(base, OTHER) && own_chosen() == OWN_BY_LIST);
+        CHECK(own_read(base, &a) && !strcmp(a.pin, "222222"));
+    }
+    own_stand_in(OFFICIAL, IDENTITY);
+    own_select(OFFICIAL, IDENTITY, OWN_SAID_LIST);          // the player makes it theirs
+    CHECK(!own_standing_in() && !strcmp(setting("server"), OFFICIAL) && !strcmp(setting("server_by"), "list " OFFICIAL));
+    CHECK(own_read(OTHER, &a) && !strcmp(a.pin, "222222"));
+
+    CHECK(own_older_official("http://older.localhost:9") && !own_older_official(OFFICIAL) && !own_older_official(""));
+    net_silent(OTHER);
+    net_answered(OFFICIAL);
+    CHECK(net_test_silent());
+    net_answered(OTHER);
+    CHECK(!net_test_silent());
+}
+
+// Signed out while the official server is listed under two addresses: nobody is signed in again when the old one is gone.
+static void signed_out_twice(void) {
+    static const char kOld[] = "http://old.example.net:7002", kNew[] = "https://new.example.net", kNext[] = "https://next.example.net";
+    OwnAccount a;
+    for (int both = 0; both < 2; both++) {
+        SET("server", kOld, "official", kOld, "acct.list", FIRST_KEY, "acct." FIRST_KEY ".server", kOld, "acct." FIRST_KEY ".name", "Rafa",
+            "acct." FIRST_KEY ".pin", "222222", "acct." FIRST_KEY ".consent", "1", "acct." OTHER_KEY ".name", "Rafa", "acct." OTHER_KEY ".server", OTHER,
+            "acct." OTHER_KEY ".pin", "222222", "acct." OTHER_KEY ".consent", "1");
+        LIST(OTHER, "1", kOld, both ? "1" : "0");
+        own_select(OTHER, "", OWN_SAID_LIST);
+        own_remember(OTHER);
+        CHECK(own_read(OTHER, &a));
+        own_forget(OTHER);
+        CHECK(!own_read(OTHER, &a) && !setting("acct." OTHER_KEY ".pin")[0] && own_read(kOld, &a));   // the other server's stays
+        LIST(OTHER, "1");                                   // the old address leaves the list
+        CHECK(!own_read(OTHER, &a) && !a.pin[0]);
+        LIST(kNext, "1");                                   // and the server moves once more
+        CHECK(!own_read(kNext, &a));
+        own_remember(kNext);
+        CHECK(!own_read(kNext, &a));
+        LIST(OTHER, "1");
+        own_remember(OTHER);
+        mod_setting_set("acct." OTHER_KEY ".name", "Luz"), mod_setting_set("acct." OTHER_KEY ".pin", "333333");   // signed in
+        CHECK(own_read(OTHER, &a) && !strcmp(a.name, "Luz"));
+        LIST(kNew, "1");
+        own_remember(kNew);
+    }
+    net_test_list((const char *const[]){NULL});
+}
+
 int main(void) {
     char url[64];
     CHECK(syslink_service_of("https://play.example.net", url, sizeof url) && !strcmp(url, "https://play.example.net"));
@@ -338,6 +403,8 @@ int main(void) {
     whose_choice();
     official_accounts();
     whose_pin();
+    stands_in();
+    signed_out_twice();
     if (failures) return 1;
     puts("spyagentmp tests: ok");
     return 0;

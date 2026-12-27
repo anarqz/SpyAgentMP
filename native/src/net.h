@@ -46,8 +46,9 @@ int net_listed(const char *base);       // -1: not in the list; 1: its official 
 enum { NET_LIST_NONE /* yet */, NET_LIST_FAILED, NET_LIST_READ };
 int net_list(int *officials);           // how the list is, and how many official servers it has
 // The server in use didn't answer, more than once. When it is no longer in the list, and the player didn't type it, the
-// official one of the list takes its place.
+// official one of the list stands in for it.
 void net_silent(const char *base);
+void net_answered(const char *base);    // it does
 
 // What the last question to the network or a server came to, for the page. 0: nothing to say.
 int net_note(char *text, size_t cap);
@@ -62,12 +63,18 @@ int own_server(char *base, size_t cap);
 const char *own_kind(const char *base); // how the log names a server: never by its address
 int own_official(const char *base);     // 1: the list calls it official, or did when it was last in it
 int own_remember(const char *official);   // the list's official server, for a start without the list
-// How the server in use came to be that: nobody chose one; this mod took it from the list, or a version before 2.4.2 did or
-// the player typed it there; or it is to stay, as the player typed it or a launcher wrote it.
-enum { OWN_NOT_CHOSEN, OWN_BY_LIST, OWN_KEPT };
+// How the server in use came to be that: nobody chose one; the mod took it, for want of one; it is one from the list, or a
+// version before 2.4.2 left it; or it is to stay, as the player typed it or a launcher wrote it.
+enum { OWN_NOT_CHOSEN, OWN_FIRST, OWN_BY_LIST, OWN_KEPT };
 int own_chosen(void);
 // server is the one in use from now on; identity: whose accounts it takes ("" its own).
-void own_select(const char *server, const char *identity, int typed);
+// how: whose choice it was.
+enum { OWN_SAID_LIST, OWN_SAID_TYPED, OWN_SAID_NOBODY /* the mod's own */ };
+void own_select(const char *server, const char *identity, int how);
+// The same for this session alone, "" ends it: the settings keep the player's server, which is asked first at the next start.
+void own_stand_in(const char *server, const char *identity);
+int own_standing_in(void);
+int own_older_official(const char *base);   // 1: an address that the official server had in an earlier version
 void own_follow(const char *server, const char *identity);   // the same, if server still is the one in use
 
 typedef struct OwnAccount {
