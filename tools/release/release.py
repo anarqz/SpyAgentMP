@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The release's two files: native/build/release/<version>/spyagentmp-mod-<version>.zip and SHA256SUMS.
+"""The release's files, in native/build/release/<version>/: spyagentmp-mod-<version>.zip, infinity.json and infinity-texts.json
+(what the Infinity Launcher reads of the game and the mod: tools/release/launcher), and SHA256SUMS.
 
     python tools/release/release.py [--zig PATH] [--skip-tests]
 
@@ -8,6 +9,7 @@ SHA256SUMS's first line is "# spyagentmp <version>"; the mod's updater checks th
 """
 import argparse
 import hashlib
+import json
 import pathlib
 import re
 import shutil
@@ -16,6 +18,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD = ROOT / "native" / "build"
+LAUNCHER = ROOT / "tools" / "release" / "launcher"
 
 
 def main():
@@ -25,8 +28,14 @@ def main():
     a = ap.parse_args()
     v = (ROOT / "VERSION").read_text().strip()
     # players sign in with the mod's app at Infinity
-    if not re.search(r'^APP_ID = "app_spyagentmp_[0-9a-f]{20,}"$', (ROOT / "native" / "build_plugin.py").read_text(encoding="utf-8"), re.M):
+    build = (ROOT / "native" / "build_plugin.py").read_text(encoding="utf-8")
+    if not re.search(r'^APP_ID = "app_spyagentmp_[0-9a-f]{20,}"$', build, re.M):
         sys.exit("native/build_plugin.py has no App ID of Infinity's site: nobody could sign in")
+    # the Launcher and the mod's own updates look at the same repository
+    theirs = json.loads((LAUNCHER / "infinity.json").read_text(encoding="utf-8"))["mod"]
+    json.loads((LAUNCHER / "infinity-texts.json").read_text(encoding="utf-8"))
+    if theirs["id"] != "spyagentmp" or f'MOD_REPO = "{theirs["repo"]}"' not in build:
+        sys.exit("infinity.json and native/build_plugin.py name different repositories")
     zig = ["--zig", a.zig] if a.zig else []
     py = [sys.executable, "-X", "utf8", str(ROOT / "native" / "build_plugin.py")]
     if not a.skip_tests:
@@ -36,10 +45,11 @@ def main():
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    name = f"spyagentmp-mod-{v}.zip"
-    shutil.copy2(BUILD / name, out / name)
-    digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
-    (out / "SHA256SUMS").write_text(f"# spyagentmp {v}\n{digest}  {name}\n", encoding="utf-8", newline="\n")
+    sums = [f"# spyagentmp {v}"]
+    for f in (BUILD / f"spyagentmp-mod-{v}.zip", LAUNCHER / "infinity.json", LAUNCHER / "infinity-texts.json"):
+        shutil.copy2(f, out / f.name)
+        sums.append(f"{hashlib.sha256((out / f.name).read_bytes()).hexdigest()}  {f.name}")
+    (out / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8", newline="\n")
     print("release files in", out)
 
 

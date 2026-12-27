@@ -1,8 +1,9 @@
 # The mod's release, built from source on GitHub's runners.
 #
 # - Pushing a tag builds spyagentmp-mod-<version>.zip (the Windows .dll and updater, the Linux .so and updater: Zig
-#   cross-compiles both) and SHA256SUMS, then attaches them to a DRAFT release for that tag, with that version's
-#   CHANGELOG.md entry as its notes. The tag must be VERSION's: v<VERSION>, or alpha-v<VERSION> for a test version
+#   cross-compiles both), infinity.json and infinity-texts.json (the Infinity Launcher's, from tools/release/launcher) and
+#   SHA256SUMS, then attaches them to a DRAFT release for that tag, with that version's CHANGELOG.md entry as its
+#   notes. A release that is published already is left as it is. The tag must be VERSION's: v<VERSION>, or alpha-v<VERSION> for a test version
 #   (X.Y.Z-rc.N, a prerelease). Publishing stays a manual click: the mod's update check never sees a draft.
 # - Run it by hand (Actions > Release > Run workflow) to build the same files as run artifacts only.
 name: Release
@@ -102,6 +103,8 @@ jobs:
           name: spyagentmp-mod
           path: |
             native/build/release/*/spyagentmp-mod-*.zip
+            native/build/release/*/infinity.json
+            native/build/release/*/infinity-texts.json
             native/build/release/*/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
@@ -129,7 +132,10 @@ jobs:
           ls -l
           v="$(tr -d '\r\n' < ../VERSION)"
           [ "$(head -n 1 SHA256SUMS)" = "# spyagentmp $v" ] || { echo "SHA256SUMS is not $v's"; exit 1; }
-          [ -f "spyagentmp-mod-$v.zip" ] || { echo "no spyagentmp-mod-$v.zip"; exit 1; }
+          for f in "spyagentmp-mod-$v.zip" infinity.json infinity-texts.json; do
+            [ -f "$f" ] || { echo "no $f"; exit 1; }
+            grep -q "  $f\$" SHA256SUMS || { echo "SHA256SUMS doesn't name $f"; exit 1; }
+          done
           tail -n +2 SHA256SUMS | sha256sum -c -
 
       - name: Notes (this version's CHANGELOG entry)
@@ -141,7 +147,7 @@ jobs:
             echo "## What's new"
             cat entry.md
             echo
-            echo "Install the zip into GoldenEye 007 XBLA PC's \`mods\` folder, or let the built-in updater do it."
+            echo "The Infinity Launcher installs it by itself. Without the Launcher, extract the zip into the game's \`resources\\mods\` folder, over the version that is there. From 2.4.0 on, the mod updates itself too: Online > Updates. (2.3.0 and older can't.)"
           } > notes.md
           cat notes.md
           echo "TITLE=SpyAgentMP $v" >> "$GITHUB_ENV"
@@ -150,8 +156,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          # players may have a published release's files already: they never change, a fix is a new version
+          if said="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>&1)"; then
+            [ "$said" = "true" ] || { echo "$GITHUB_REF_NAME is published already"; exit 1; }
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          elif [ "$said" != "release not found" ]; then
+            echo "$said"; exit 1
           else
             pre=""
             case "$GITHUB_REF_NAME" in alpha-v*) pre="--prerelease" ;; esac

@@ -1,0 +1,2 @@
+# attached to releases as they are, on every system
+tools/release/launcher/*.json -text

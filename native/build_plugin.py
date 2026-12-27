@@ -46,7 +46,7 @@ GAME_ID = "spyagentmp"          # at Infinity
 # The App ID of the mod's app on Infinity's site: no secret. (The game's id alone does for infinity-dev, not for Infinity.)
 APP_ID = "app_spyagentmp_9114f05477fc1bc8a6445008"
 MOD_NAME = "SpyAgentMP"
-MOD_REPO = "InfinityMP/SpyAgentMP"            # the updater's GitHub repo
+MOD_REPO = "anarqz/SpyAgentMP"                # the updater's GitHub repo: its real name, not one that leads there
 ENV = "SPYMP"
 OFFICIAL_SERVER = "https://spyagentmp.infinitymp.dev"
 # The official server's old addresses, lowercase, the oldest first: a setting or a listing that names one is the
@@ -71,6 +71,10 @@ TARGETS = {"windows": ("x86_64-windows-gnu", f"{MOD_ID}.dll"), "linux": ("x86_64
 WARN = ["-Wall", "-Wextra", "-Werror", "-std=c11"]
 INCLUDE = ["-I", str(JUICE / "include"), "-DJUICE_STATIC", "-I", str(SRC), "-I", str(modcore.SRC),
            "-I", str(SDK / "include"), "-I", str(SDK / "parts" / "include")]
+# No folder of the computer that builds is in what players get (package() looks): a user's folder has their name.
+HOME = pathlib.Path.home()
+NO_FOLDERS = [f"-ffile-prefix-map={HOME}=~", f"-ffile-prefix-map={ROOT}={MOD_ID}"]
+A_USERS_FOLDER = re.compile(rb"(?i)[a-z]:[\\/]{1,2}users[\\/]{1,2}[\w.~-]+[\\/]|/(?:home|users)/[\w.-]+/")
 # What is taken of the mod core: the seat server's client, and the system layer under it
 SEAT_CLIENT = {
     "windows": (["seatapi.c", "plat_win.c", "plat_http_win.c", "plat_secret_win.c"], ["-lws2_32", "-lwinhttp", "-lcrypt32"]),
@@ -106,8 +110,12 @@ def cargo(cmd, cwd, zig):
 def build_library(zig, target):
     """Infinity's library from the SDK's source. Returns the file."""
     triple, name = LIBRARY[target]
-    cargo(["zigbuild" if target == "linux" else "build", "--release", "-p", "infinity", "--target", triple], SDK, zig)
-    return ROOT / "rust" / "target" / triple.removesuffix(".2.31") / "release" / name
+    plain = triple.removesuffix(".2.31")
+    # --config adds to the SDK's own flags; RUSTFLAGS would replace them
+    flags = json.dumps([f"--remap-path-prefix={HOME}=~", f"--remap-path-prefix={ROOT}={MOD_ID}"])
+    cargo(["zigbuild" if target == "linux" else "build", "--release", "-p", "infinity", "--target", triple,
+           "--config", f"target.{plain}.rustflags={flags}"], SDK, zig)
+    return ROOT / "rust" / "target" / plain / "release" / name
 
 
 def library_licenses(out):
@@ -170,7 +178,7 @@ def build_juice(zig, triple, target, debug):
     extra = ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-D_CRT_SECURE_NO_WARNINGS"] if target == "windows" else ["-fPIC", "-D_GNU_SOURCE"]
     for s in JUICE_SOURCES:
         o = out / (s[:-2] + ".o")
-        run([zig, "cc", "-target", triple, "-c", "-O0" if debug else "-O2", *JUICE_FLAGS, *extra,
+        run([zig, "cc", "-target", triple, "-c", "-O0" if debug else "-O2", *JUICE_FLAGS, *extra, *NO_FOLDERS,
              "-I", JUICE / "include" / "juice", "-I", JUICE / "include", "-o", o, JUICE / "src" / s])
         objs.append(o)
     return objs
@@ -183,7 +191,7 @@ def build(zig, target, debug, out_dir):
     out_dir.mkdir(parents=True, exist_ok=True)
     core, libs = core_sources(target)
     cmd = [zig, "cc", "-target", triple, "-shared", "-fvisibility=hidden", "-O0" if debug else "-O2", "-g" if debug else "-s",
-           *WARN, *INCLUDE, *PRODUCT, f'-D{ENV}_VERSION="{version()}"', "-o", out_dir / name,
+           *WARN, *NO_FOLDERS, *INCLUDE, *PRODUCT, f'-D{ENV}_VERSION="{version()}"', "-o", out_dir / name,
            *[SRC / s for s in SOURCES], *core, *juice]
     if target == "linux":
         cmd += ["-fPIC", "-D_GNU_SOURCE=", "-Wl,--no-undefined"]
@@ -197,7 +205,7 @@ def build_updater(zig, target):
     triple, ext, extra = parts.UPDATER_TARGETS[target]
     out = mod_dir() / f"{MOD_ID}-updater{ext}"
     out.parent.mkdir(parents=True, exist_ok=True)
-    run(parts.updater_command(zig, out, triple, extra, NAMES))
+    run(parts.updater_command(zig, out, triple, extra, [*NAMES, *NO_FOLDERS]))
     for junk in mod_dir().glob("*.pdb"):
         junk.unlink()
     if target == "linux":
@@ -222,8 +230,17 @@ def copy_package():
     shutil.copy2(ROOT / "CHANGELOG.md", mod_dir() / "CHANGELOG.md")
 
 
+def users_folder(data):
+    """A path in a user's folder that these bytes have, as text or as Windows' wide text; "" when there is none."""
+    at = A_USERS_FOLDER.search(data) or A_USERS_FOLDER.search(data[::2]) or A_USERS_FOLDER.search(data[1::2])
+    return at[0].decode("ascii", "replace") if at else ""
+
+
 def package():
-    """The zip, with the Unix modes that Linux needs."""
+    """The zip, with the Unix modes that Linux needs. None when a file of it has a path in a user's folder."""
+    for f in sorted(mod_dir().rglob("*")):
+        if f.is_file() and (path := users_folder(f.read_bytes())):
+            sys.exit(f"{f.relative_to(BUILD)} has a path in a user's folder, {path}: not packaged")
     zpath = BUILD / f"{MOD_ID}-mod-{version()}.zip"
     runs = {f"{MOD_ID}-updater", f"{MOD_ID}-updater.sh"}
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
