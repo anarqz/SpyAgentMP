@@ -310,7 +310,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
         threading.Thread(target=lists.serve_forever, daemon=True).start()
         listed = {"INFINITY_BEHOLDER": f"http://127.0.0.1:{lists.server_address[1]}"}
         try:
-            network = start("network", [dev_exe, "servers", GAME], stdin=subprocess.PIPE)
+            network = start("network", [dev_exe, "servers", GAME, "Ann", "Bob", "Cid", "Dan", "Moe", "Eve"], stdin=subprocess.PIPE)
             answers(IDENTITY + "/", network)
 
             def tell(line):
@@ -338,11 +338,11 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             bob.press("Friends")
             bob.press("Ann")
             bob.press("Join")
-            bob.says(f"Your friend plays on {SEAT}, but the server list can't be read")
+            bob.says(f"The server list can't be read to check {SEAT}, so nothing changed.")
             Lists.servers = ["http://another.localhost:9"]
             bob.press("Ann")
             bob.press("Join")
-            bob.says(f"Your friend plays on {SEAT}, which isn't in the server list. If you trust it, type it under Server.")
+            bob.says(f"{SEAT} isn't in the server list, so nothing changed. If you trust it, type it under Server.")
             time.sleep(2)
             assert bob.server() == "http://127.0.0.1:9" and seated() == 1, "Bob followed to a server that isn't listed"
             Lists.servers.append(SEAT)
@@ -443,13 +443,27 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             new.wait("^state 1 ")
             print("  signed in on the page with Discord's stand-in: Nia is seated")
             # started to play on a server that isn't listed (any more): stays where they were
-            moe = play("Moe", account="Dan", more=dict(listed, INFINITY_PLAY="http://elsewhere.localhost:7999"))
+            moe = play("Moe", more=dict(listed, INFINITY_PLAY="http://elsewhere.localhost:7999"))
             moe.wait("^state 1 ")
-            moe.says("Your friend plays on http://elsewhere.localhost:7999, which isn't in the server list.")
+            said = "http://elsewhere.localhost:7999 isn't in the server list, so nothing changed."
+            moe.says(said)
+            moe.press("Friends")
+            moe.press("Back")
+            moe.press("Server")
+            moe.says(said)   # where it can be typed
+            moe.press("Back")
+            assert said not in " ".join(label for _, label, _ in moe.rows()), "the address never goes away"
             assert moe.server() == SEAT
             print("  started with a server that isn't listed: Moe is told, and plays on the one from before")
             for p in (cid, new, moe):
                 p.end()
+            if b"SPYMP_TEST_OFFICIAL" in plugin.read_bytes():   # (a released one knows only the real one)
+                eve = play("Eve", "http://127.0.0.1:9", more=dict(INFINITY_BEHOLDER="http://127.0.0.1:9", INFINITY_PLAY=SEAT, SPYMP_TEST_OFFICIAL=SEAT))
+                eve.wait("^state 1 ")
+                eve.says("You play on Test server now.")
+                assert eve.server() == SEAT
+                eve.end()
+                print("  the official server is followed though the list can't be read")
 
             print("a server with accounts of its own:")
             mine = tmp / "own"

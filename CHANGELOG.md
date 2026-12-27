@@ -2,9 +2,10 @@
 
 ## 2.4.1
 
-- Joining a friend, or taking an invitation, changes your server only to one that is in Infinity's server list, and the
-  page then names it. When the friend plays on another one, nothing changes and the page shows its address: if you trust
-  that server, type it under Server yourself. The same goes for a server that the game is started with.
+- Joining a friend, or taking an invitation, changes your server only to the official one or one that is in Infinity's
+  server list, and the page then names it. When the friend plays on another one, nothing changes and the page shows its
+  address: if you trust that server, type it under Server yourself. The same goes for a server that the game is started
+  with.
 - The page says that signing out and in again may help when Infinity doesn't let an account play.
 - Server: unchanged.
 

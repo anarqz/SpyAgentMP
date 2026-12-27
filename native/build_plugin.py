@@ -184,14 +184,14 @@ def build_juice(zig, triple, target, debug):
     return objs
 
 
-def build(zig, target, debug, out_dir):
+def build(zig, target, debug, out_dir, *more):
     """The plugin into out_dir. Returns the file."""
     triple, name = TARGETS[target]
     juice = build_juice(zig, triple, target, debug)
     out_dir.mkdir(parents=True, exist_ok=True)
     core, libs = core_sources(target)
     cmd = [zig, "cc", "-target", triple, "-shared", "-fvisibility=hidden", "-O0" if debug else "-O2", "-g" if debug else "-s",
-           *WARN, *NO_FOLDERS, *INCLUDE, *PRODUCT, f'-D{ENV}_VERSION="{version()}"', "-o", out_dir / name,
+           *WARN, *NO_FOLDERS, *INCLUDE, *PRODUCT, *more, f'-D{ENV}_VERSION="{version()}"', "-o", out_dir / name,
            *[SRC / s for s in SOURCES], *core, *juice]
     if target == "linux":
         cmd += ["-fPIC", "-D_GNU_SOURCE=", "-Wl,--no-undefined"]
@@ -278,7 +278,7 @@ def test(zig):
     plat, plat_libs = modcore.PLAT[target]
     run([zig, "cc", *WARN, *INCLUDE, *(["-D_GNU_SOURCE="] if target == "linux" else []), "-o", player, HERE / "tests" / "player.c",
          *[modcore.SRC / s for s in plat], *plat_libs, *(["-lws2_32"] if target == "windows" else [])])
-    plugin = build(zig, target, False, BUILD / "tests" / "mod" / "plugin")
+    plugin = build(zig, target, False, BUILD / "tests" / "mod" / "plugin", f"-D{ENV}_TESTING")
     library = build_library(zig, target)
     cargo(["build", "-p", "infinity-dev"], SDK, zig)
     cargo(["build", "-p", "spyagentmp-server"], ROOT / "rust", zig)

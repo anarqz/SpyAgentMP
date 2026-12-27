@@ -72,7 +72,9 @@ int net_post_text(void (*job)(void *), const char *text) {
 // ---- what there is to say
 static PlatLock g_lock = PLAT_LOCK_INIT;   // everything below
 static char g_note[256], g_pass_why[256], g_pass_for[256], g_invited_by[32];
-static char g_follow[256];                 // where a friend plays, until the server list was looked at
+static int g_note_kept;
+static char g_follow[256];                 // where a friend plays, until the server list was looked at,
+static uint64_t g_follow_from;             // since when
 static NetServer g_servers[NET_SERVERS];
 static int g_nservers, g_list_failed, g_waiting;
 static atomic_int g_measuring;
@@ -83,10 +85,18 @@ int net_note(char *text, size_t cap) {
     plat_unlock(&g_lock);
     return text[0] != 0;
 }
-void net_note_set(const char *text) {
+static void note_set(const char *text, int kept) {
     plat_lock(&g_lock);
     snprintf(g_note, sizeof g_note, "%s", text ? text : "");
+    g_note_kept = kept;
     plat_unlock(&g_lock);
+}
+void net_note_set(const char *text) { note_set(text, 0); }
+int net_note_kept(void) {
+    plat_lock(&g_lock);
+    const int kept = g_note_kept;
+    plat_unlock(&g_lock);
+    return kept;
 }
 
 // ---- the library
@@ -214,13 +224,14 @@ static void measure(void *arg) {   // how far the servers are
 
 static void follow_job(void *address);
 
-// Whom the player follows plays there. Not taken: failed, the list can't be read; else it isn't in the list.
+// Where the player was to go, to a friend or as the game was started. Not taken: failed, the list can't be read; else it
+// isn't in the list.
 static void not_followed(const char *base, int failed) {
     char shown[128], text[256];
     snprintf(shown, sizeof shown, "%.120s", base);
-    snprintf(text, sizeof text, failed ? mod_tr("spyagentmp.server.unchecked", "Your friend plays on %s, but the server list can't be read to check it. Try again later.")
-                                       : mod_tr("spyagentmp.server.unlisted", "Your friend plays on %s, which isn't in the server list. If you trust it, type it under Server."), shown);
-    net_note_set(text);
+    snprintf(text, sizeof text, failed ? mod_tr("spyagentmp.server.unchecked", "The server list can't be read to check %s, so nothing changed. Try again later.")
+                                       : mod_tr("spyagentmp.server.unlisted", "%s isn't in the server list, so nothing changed. If you trust it, type it under Server."), shown);
+    note_set(text, 1);   // the player may want to type the address
     mod_log("server: %s is not followed: %s", own_kind(base), failed ? "no server list" : "not in the server list");
 }
 
@@ -310,7 +321,7 @@ void net_choose(const char *address) {
 }
 
 // INFINITY_EV_PLAY: a friend's or an inviter's client named this address, or whoever started the game. It is anybody's, so
-// it is taken only when Infinity lists it: on_listings goes on.
+// it is taken only when Infinity lists it (on_listings goes on), or when it is the official server.
 static void follow(Infinity *inf, const char *address) {
     char base[256], here[256];
     own_server(here, sizeof here);
@@ -318,10 +329,23 @@ static void follow(Infinity *inf, const char *address) {
         net_choose(address);   // which says so
         return;
     }
+    const int official = own_official(base);
     plat_lock(&g_lock);
-    snprintf(g_follow, sizeof g_follow, "%s", base);
+    snprintf(g_follow, sizeof g_follow, "%s", official ? "" : base);
+    g_follow_from = plat_ms();
     plat_unlock(&g_lock);
-    infinity_browse(inf);   // the list, at most ten seconds old
+    if (official) net_post_text(follow_job, base);   // known without the list
+    else infinity_browse(inf);   // the list, at most ten seconds old
+}
+
+// A list that never comes: nobody is moved minutes later.
+static void follow_ends(void) {
+    enum { MOST = 30000 };
+    char to[sizeof g_follow] = "";
+    plat_lock(&g_lock);
+    if (g_follow[0] && plat_ms() - g_follow_from > MOST) memcpy(to, g_follow, sizeof to), g_follow[0] = 0;
+    plat_unlock(&g_lock);
+    if (to[0]) not_followed(to, 1);
 }
 
 // ---- what Infinity tells
@@ -370,6 +394,7 @@ static void events(void *arg) {
             on_event(inf, &e);
             e.size = sizeof e;
         }
+        follow_ends();
         plat_sleep_ms(50);
     }
 }

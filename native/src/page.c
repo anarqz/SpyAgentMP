@@ -50,8 +50,8 @@ static char g_field_text[256];
 static uint64_t g_last_build;                 // plat_ms of the last build; long ago: the page was opened again
 
 static void show(int view) {
+    if (g_view == VIEW_SERVERS || !net_note_kept()) net_note_set(NULL);
     g_view = view, g_from = 0;
-    net_note_set(NULL);
 }
 
 static int action_of(const char *id, const char *suffix) {
@@ -730,9 +730,9 @@ static int page_rows(void *user, GePluginRow *out, int max) {
     g_last_build = now;
     if (opened && g_view != VIEW_MATCHES) {
         char note[256];
-        const int news = net_note(note, sizeof note) && strcmp(note, g_seen);   // since the page was closed, or as the game started
-        show(VIEW_MAIN);
-        if (news) net_note_set(note);
+        // what came since the page was closed, or as the game started, stays
+        if (!net_note(note, sizeof note) || !strcmp(note, g_seen)) net_note_set(NULL);
+        g_view = VIEW_MAIN, g_from = 0;
     }
     switch (g_view) {
     case VIEW_MATCHES: matches_rows(&b); break;

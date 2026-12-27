@@ -161,10 +161,15 @@ int own_server(char *base, size_t cap) {
     return !others && !same(base, official);
 }
 
-const char *own_kind(const char *base) {
+int own_official(const char *base) {
     char official[256];
-    return seatapi_base(SEATAPI_DEFAULT_SERVER, official, sizeof official) && same(base, official) ? "the official server" : "a community server";
+#ifdef SPYMP_TESTING
+    if (plat_getenv("SPYMP_TEST_OFFICIAL", official, sizeof official)) return same(base, official);
+#endif
+    return seatapi_base(SEATAPI_DEFAULT_SERVER, official, sizeof official) && same(base, official);
 }
+
+const char *own_kind(const char *base) { return own_official(base) ? "the official server" : "a community server"; }
 
 void own_start(void) {
     char v[256];

@@ -43,6 +43,7 @@ void net_choose(const char *address);   // the player wants to play there: looks
 
 // What the last question to the network or a server came to, for the page. 0: nothing to say.
 int net_note(char *text, size_t cap);
+int net_note_kept(void);                // 1: it has an address to type under Server, and stays until then
 void net_note_set(const char *text);    // NULL: gone
 
 // ---- own.c: the server in use, and a server's own accounts. Both stay in the settings where 2.3.x kept them (server,
@@ -51,6 +52,7 @@ void net_note_set(const char *text);    // NULL: gone
 // as is known (own_follow has what the server says).
 int own_server(char *base, size_t cap);
 const char *own_kind(const char *base); // how the log names a server: never by its address
+int own_official(const char *base);     // 1: the official server, which the mod knows by itself
 void own_start(void);                   // a server setting with an old address of the official server is rewritten
 // server is the one in use from now on; identity: whose accounts it takes ("" its own).
 void own_select(const char *server, const char *identity);
