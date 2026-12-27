@@ -257,21 +257,21 @@ static void choose_job(void *address) {
         return;
     }
     if (v.room && strcmp(here, base)) {
-        mod_log("server: %s is not taken during a match", base);
+        mod_log("server: %s is not taken during a match", own_kind(base));
         net_note_set(mod_tr("spyagentmp.server.in_match", "You are in a match. Leave it first, then try again."));
         return;
     }
     SeatApiResult r = seatapi_status(base, &st);
     free(st.lobby_ca);
     if (r.status != 200 || !st.lobby[0]) {
-        mod_log("server: %s is not taken (%d %s)", base, r.status, r.code);
+        mod_log("server: %s is not taken (%d %s)", own_kind(base), r.status, r.code);
         net_note_set(r.status ? mod_tr("spyagentmp.server.not_ours", "That server isn't one for this game.")
                               : mod_tr("spyagentmp.server.offline", "No server answers there."));
         return;
     }
     net_note_set(NULL);
     own_select(base, st.identity);
-    mod_log("server: %s (%s) is chosen", base, st.name);
+    mod_log("server: %s (%s) is chosen", own_kind(base), st.name);
     mod_follow_name();
     syslink_wake();
 }
@@ -342,7 +342,7 @@ void net_start(void) {
 #endif
     g_library = plat_dl_open(path);
     if (!infinity_load(g_library, plat_dl_sym)) {
-        mod_log("infinity: %s is missing or too old (%lu): no Infinity account, friends or server list", path, plat_last_error());
+        mod_log("infinity: its library is missing or too old (%lu): no Infinity account, friends or server list", plat_last_error());
         atomic_store(&g_missing, 1);
         return;
     }

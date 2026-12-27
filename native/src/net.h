@@ -50,6 +50,7 @@ void net_note_set(const char *text);    // NULL: gone
 // The base URL of the server in use into base: the player's, else the official one. 1: it keeps accounts of its own, as far
 // as is known (own_follow has what the server says).
 int own_server(char *base, size_t cap);
+const char *own_kind(const char *base); // how the log names a server: never by its address
 void own_start(void);                   // a server setting with an old address of the official server is rewritten
 // server is the one in use from now on; identity: whose accounts it takes ("" its own).
 void own_select(const char *server, const char *identity);

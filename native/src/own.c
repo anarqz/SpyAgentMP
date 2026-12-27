@@ -110,22 +110,14 @@ static void in_use_write(const OwnAccount *a) {
     mod_setting_set("pin", a->pin);
     mod_setting_set("consent18", a->consent ? "1" : "0");
 }
-// Settings written by hand have an account in use and none that is kept: it is the server's that they name. Once accounts
-// are kept, the one in use counts for nothing by itself: a launcher may have written another server since, and the PIN
-// would go there.
+// Settings written by hand have an account in use and none that is kept. Which server it is for can't be known: a launcher
+// may have written another one since, and the PIN would go there. So the account in use counts for nothing by itself, and
+// the player is asked. (2.3.x keeps every account that signed in.)
 static int by_hand(void) {
     char list[32];
     return !mod_setting("acct.list", list, sizeof list);
 }
 
-static int kept_read(const char *base, OwnAccount *a) {
-    char origin[256];
-    int identity;
-    if (slot_read(base, a)) return 1;
-    if (!by_hand() || !in_use(origin, sizeof origin, &identity) || identity || !same(origin, base)) return 0;
-    in_use_read(a);
-    return a->name[0] != 0;
-}
 static void kept_write(const char *base, const OwnAccount *a) {
     char origin[256];
     int identity;
@@ -138,7 +130,7 @@ int own_read(const char *server, OwnAccount *a) {
     memset(a, 0, sizeof *a);
     if (!seatapi_base(server, base, sizeof base)) return 0;
     plat_lock(&g_kept);
-    const int r = kept_read(base, a);
+    const int r = slot_read(base, a);
     plat_unlock(&g_kept);
     return r;
 }
@@ -169,6 +161,11 @@ int own_server(char *base, size_t cap) {
     return !others && !same(base, official);
 }
 
+const char *own_kind(const char *base) {
+    char official[256];
+    return seatapi_base(SEATAPI_DEFAULT_SERVER, official, sizeof official) && same(base, official) ? "the official server" : "a community server";
+}
+
 void own_start(void) {
     char v[256];
     plat_lock(&g_kept);
@@ -188,7 +185,8 @@ static void kept_select(const char *server, const char *identity) {
     if (!had || !same(was, now) || was_identity != to_identity || !by_hand()) {
         OwnAccount a, kept;
         in_use_read(&a);
-        if (had && a.name[0] && by_hand()) slot_write(was, was_identity, &a);
+        // an Infinity account is where `identity` says, which only a choice of the player's changes: 2.3.x finds it again
+        if (had && was_identity && a.name[0] && by_hand()) slot_write(was, 1, &a);
         // what 2.3.x reads of the account in use is this place's from here on, or nobody's
         slot_read(now, &kept);
         if (strcmp(kept.name, a.name) || strcmp(kept.pin, a.pin) || kept.consent != a.consent) {
@@ -264,7 +262,7 @@ static void read_policy(const char *server) {
 void own_policy_changed(const char *server) {
     OwnAccount a;
     plat_lock(&g_kept);
-    if (kept_read(server, &a)) {
+    if (slot_read(server, &a)) {
         a.consent = 0;
         kept_write(server, &a);
     }
@@ -310,7 +308,8 @@ static void sign_in(const Ask *q) {
     seatapi_presence_end(q->server, p.token);
     own_keep(q->server, &a);
     net_note_set(NULL);
-    mod_log("own account: %s on %s", a.name, q->server);
+    mod_log("own account: %s on %s", a.name, own_kind(q->server));
+    syslink_again();   // a seat was refused to this very name and PIN perhaps: the server takes them now
     memset(&a, 0, sizeof a), memset(&before, 0, sizeof before), memset(&p, 0, sizeof p);
 }
 

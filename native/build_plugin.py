@@ -57,7 +57,7 @@ PRODUCT = [*modcore.product_defines(id=MOD_ID, game=GAME_ID, default_server=OFFI
            *NAMES, f'-D{ENV}_APP_ID="{APP_ID}"']
 
 # The mod's own sources (native/src). Add each new file here.
-SOURCES = ["plugin.c", "page.c", "i18n.c", "net.c", "own.c", "syslink.c", "nx_json.c"]
+SOURCES = ["plugin.c", "page.c", "i18n.c", "net.c", "own.c", "syslink.c", "clean.c", "nx_json.c"]
 # libjuice (third_party/libjuice, MPL-2.0): the ICE connections of System Link over the internet. Its own warnings
 # are its own: built without -Werror and the mod's warning set.
 JUICE = HERE / "third_party" / "libjuice"
@@ -70,7 +70,7 @@ JUICE_LIBS = {"windows": ["-lbcrypt", "-liphlpapi"], "linux": []}
 TARGETS = {"windows": ("x86_64-windows-gnu", f"{MOD_ID}.dll"), "linux": ("x86_64-linux-gnu.2.31", f"lib{MOD_ID}.so")}
 WARN = ["-Wall", "-Wextra", "-Werror", "-std=c11"]
 INCLUDE = ["-I", str(JUICE / "include"), "-DJUICE_STATIC", "-I", str(SRC), "-I", str(modcore.SRC),
-           "-I", str(SDK / "include"), "-I", str(SDK / "parts" / "include")]
+           "-I", str(SDK / "include"), "-I", str(SDK / "parts" / "include"), "-I", str(SDK)]
 # No folder of the computer that builds is in what players get (package() looks): a user's folder has their name.
 HOME = pathlib.Path.home()
 NO_FOLDERS = [f"-ffile-prefix-map={HOME}=~", f"-ffile-prefix-map={ROOT}={MOD_ID}"]

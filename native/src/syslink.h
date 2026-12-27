@@ -63,6 +63,8 @@ void syslink_view(SyslinkView *out);
 void syslink_watch(void);
 // Who plays or where changed, or Infinity has news of a pass: looked at now.
 void syslink_wake(void);
+// A server's own account signed in: a seat that was refused is asked for again, also with the same name and PIN.
+void syslink_again(void);
 void syslink_host(void);
 void syslink_join(uint32_t room);
 void syslink_leave(void);

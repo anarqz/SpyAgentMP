@@ -6,11 +6,16 @@
   Discord on the Online page. It is the same gamertag as before, with its friends. If you don't use the Launcher, you may
   have to sign in once more after this update.
 - Friends on the Online page: invite them to the server you play on, and join them on theirs.
-- The Online page has the list of servers, a report of a bug (a file with the game's logs on your desktop; nothing is
+- The Online page has the list of servers, a report of a bug (a file with this version's logs on your desktop; nothing is
   sent by itself), and updates that are in place at the game's next start.
+- The mod's lines in the game's log no longer have the IP addresses of the players you meet, nor a community server's
+  address, and the bug report leaves out every address, also the game's and other mods'. The logs of 2.3.0 and older
+  have them (`resources\runtime\logs`): don't post those.
 - When you sign out or change the server during a match, or the server bars you, the game says so and leaves the match.
-- Servers that keep gamertags and PINs of their own work as before. A PIN is only ever sent to the server it is for.
-- 2.3.0 can still be used, and both play together. After going back to it, its account is where it was.
+- Servers that keep gamertags and PINs of their own work as before. A PIN is only ever sent to the server it is for:
+  one that you wrote into the settings by hand, and never signed in with, is asked for once more.
+- 2.3.0 can still be used, and both play together. After going back to it, its account is where it was. The Infinity
+  Launcher updates to the newest version by itself, so to stay on 2.3.0, start the game without it.
 - The mod's folder has a new file, infinity.dll (Linux: libinfinity.so): Infinity's library.
 - Server: on NobodyPlaysLonelyNow 031e88e and npln-protocol. It checks the players' passes and stays in the server list
   with the Infinity SDK. Settings, keys, bans and accounts are used as they are, and SpyAgentMP 2.3.0 plays on it as

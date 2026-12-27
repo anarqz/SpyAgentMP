@@ -33,4 +33,4 @@ body:
     id: logs
     attributes:
       label: The report's file
-      description: Drag the .zip here. It has no PIN and no password in it, but anybody can read what you attach.
+      description: Drag the .zip here. It has no PIN, password or IP address in it, but it has the gamertags of those you played with, and anybody can read what you attach.

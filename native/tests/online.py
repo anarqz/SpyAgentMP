@@ -6,6 +6,7 @@ Run by build_plugin.py --test, which builds the parts. SPYMP_TEST_OLD=<a release
 new one too.
 """
 import http.cookiejar
+import http.server
 import json
 import os
 import pathlib
@@ -54,6 +55,52 @@ def sign_in_on_the_web(code, who):
     form = re.search(r"name=form value='([^']+)'", page)[1]
     ticks = [("agree", v) for v in re.findall(r"name=agree value=(\d+)", page)]
     web.open(f"{IDENTITY}/discord/confirm", urllib.parse.urlencode([("form", form), *ticks]).encode(), timeout=20).read()
+
+
+def signed_in(server, name, pin):
+    """The settings of 2.3.x after a sign-in with a server's own account: what is in use, and what is kept for the server."""
+    key = 1469598103934665603
+    for c in server.lower().encode():
+        key = ((key ^ c) * 1099511628211) % 2**64
+    key = f"{key:016x}"
+    return {"pin_name": name, "pin": pin, "consent18": "1", "acct.list": key, f"acct.{key}.server": server, f"acct.{key}.name": name,
+            f"acct.{key}.pin": pin, f"acct.{key}.consent": "1"}
+
+
+class SlowNo(http.server.BaseHTTPRequestHandler):
+    """A seat server that takes three seconds to refuse the first seat, and takes everybody after that."""
+    seats = 0
+    seat = {"sessionId": "s", "sessionKey": "k", "state": "seated", "ticket": {"token": "t"}, "nextPollMs": 10000}
+
+    def answer(self, status, said):
+        said = json.dumps(said).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(said)))
+        self.end_headers()
+        self.wfile.write(said)
+
+    def do_GET(self):
+        self.answer(200, SlowNo.seat if "/sessions/" in self.path else {"bootId": "b", "name": "slow", "lobbyEndpoint": "x:1", "seatsTotal": 1, "seated": 0, "queued": 0, "lobbies": {}})
+
+    def do_DELETE(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.answer(200, {})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path == "/seat/v1/presence":
+            return self.answer(200, {"token": "t", "name": "Rafa", "ttlMs": 90000, "privacyAccepted": True, "privacyVersion": "1"})
+        if self.path != "/seat/v1/sessions":
+            return self.answer(404, {"error": {"code": "NOT_FOUND", "message": "no"}})
+        SlowNo.seats += 1
+        if SlowNo.seats == 1:
+            time.sleep(3)
+            return self.answer(401, {"error": {"code": "PIN_WRONG", "message": "no"}})
+        self.answer(201, SlowNo.seat)
+
+    def log_message(self, *args):
+        pass
 
 
 def until(what, true, seconds=30):
@@ -343,7 +390,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             st, made = ask(OWN + "/seat/v1/profiles", {"name": "Rafa"})
             assert st == 201, made
             wrong = "000000" if made["pin"] != "000000" else "111111"
-            rafa = play("Rafa", OWN, "new", pin_name="Rafa", pin=made["pin"], consent18="1")   # settings of 2.3.x
+            rafa = play("Rafa", OWN, "new", **signed_in(OWN, "Rafa", made["pin"]))
             rafa.wait("^state 1 ")
             luz = play("Luz", SEAT, "new")   # comes from the other server, and makes a gamertag here
             luz.wait("^state 0 .*Sign in", 0, 40)
@@ -368,7 +415,10 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
                 (tmp / "Desktop").mkdir()
                 played = tmp / "game" / "runtime" / "logs"
                 played.mkdir(parents=True)
-                (played / "ge_001.log").write_text(f"a line of the game's\nand one with {made['pin']} in it\n", encoding="utf-8")
+                version = re.search(r"SpyAgentMP (\S+) on GoldenEye", "\n".join(rafa.lines))[1]
+                (played / "ge_001.log").write_text(f"a line of the game's\n[mod spyagentmp] SpyAgentMP {version} on GoldenEye 1.1.1\nand one with {made['pin']} in it\n"
+                                                   "another mod's: 203.0.113.7:5000 and 2001:db8::7 at http://play.example.net:7000/x\n", encoding="utf-8")
+                (played / "ge_002.log").write_text("[mod spyagentmp] SpyAgentMP 2.3.0 on GoldenEye 1.1.1\nlinked: 203.0.113.8 an old line\n", encoding="utf-8")
                 rafa.press("Report a bug")
                 rafa.press("Make the report")
                 rafa.shows("Open the form")
@@ -377,15 +427,50 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
                     inside = {n: z.read(n).decode("utf-8", "replace") for n in z.namelist()}
                 assert any("a line of the game's" in x for x in inside.values()), list(inside)
                 assert not any(made["pin"] in x for x in inside.values()), "the PIN is in the report"
-                print(f"  a bug report: {sorted(inside)} in {made_zip.parent.name}, without the PIN")
+                assert "logs/ge_001.log" in inside and "logs/ge_002.log" not in inside, list(inside)
+                assert "another mod's: <address>:5000 and <address> at http://<address>/x" in inside["logs/ge_001.log"]
+                for there in ("203.0.113", "2001:db8", "example.net", "127.0.0.1", "an old line"):
+                    assert not any(there in x for x in inside.values()), f"{there} is in the report"
+                assert not list(rafa.folder.glob("bug-*")), "the copies are still there"
+                print(f"  a bug report: {sorted(inside)} in {made_zip.parent.name}, without the PIN and addresses")
             for p in (luz, rafa):
                 p.end()
             until("every seat is given back", lambda: seated(OWN) == 0)
-            eva = play("Eva", OWN, "new", pin_name="Rafa", pin=wrong, consent18="1")
+            # an account in the settings that never signed in: whose PIN it is can't be known, so the player is asked
+            uma = play("Uma", OWN, "new", pin_name="Rafa", pin=made["pin"], consent18="1")
+            uma.wait("^state 0 .*Sign in", 0, 40)
+            uma.shows("Your gamertag on this server")
+            assert not any("seat join" in x or "is seated" in x for x in uma.lines), "a PIN went to a server by itself"
+            uma.type("Gamertag", "Rafa")
+            uma.type("PIN", made["pin"])
+            uma.press("Sign in")
+            uma.press("I am 18")
+            uma.wait("is seated on")
+            uma.end()
+            print("  written by hand: asked for once more, then seated")
+            eva = play("Eva", OWN, "new", **signed_in(OWN, "Rafa", wrong))
             print("  a wrong PIN:", eva.wait("^state 0 (?!Connecting).", 0, 40)[8:])
             time.sleep(6)
             assert sum("seat join failed" in x for x in eva.lines) == 1, "a wrong PIN was sent again"
             eva.end()
+            # signed out and in again, with the same name and PIN, while the server still thinks of its first refusal
+            slow = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowNo)
+            threading.Thread(target=slow.serve_forever, daemon=True).start()
+            at = f"http://127.0.0.1:{slow.server_address[1]}"
+            ivo = play("Ivo", at, "new", **signed_in(at, "Rafa", "222222"))
+            until("the first seat is asked for", lambda: SlowNo.seats == 1)
+            ivo.press("Sign out")
+            ivo.press("Yes, sign out")
+            ivo.type("Gamertag", "Rafa")
+            ivo.type("PIN", "222222")
+            ivo.press("Sign in")
+            ivo.wait("own account: Rafa on")
+            assert not any("seat join failed" in x for x in ivo.lines), "too late for this test"
+            ivo.wait("seat join failed")
+            ivo.wait("is seated on", 0, 15)
+            ivo.end()
+            slow.shutdown()
+            print("  refused, but signed in again meanwhile with the same PIN: seated")
 
             # a server whose policy changed since the player accepted it
             port = tmp / "port"
@@ -394,7 +479,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             at = "http://127.0.0.1:" + port.read_text().strip()
             answers(at + "/seat/v1/status", fake)
             assert ask(at + "/test/v1/config", {"enforce": True})[0] == 204
-            gil = play("Gil", at, "new", pin_name="Rafa", pin="222222", consent18="1")
+            gil = play("Gil", at, "new", **signed_in(at, "Rafa", "222222"))
             print("  another policy than the one that was accepted:", gil.wait("^state 0 Accept", 0, 60)[8:])
             gil.press("I am 18")
             gil.wait("is seated on")   # (it has no matches, and says that)
@@ -405,6 +490,8 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             for p in players:
                 for line in p.lines if p.name != "Dan" else ():   # (2.3.0 did tell the address)
                     assert not re.match(r"state .*(://|localhost|127\.0)", line), (p.name, line)
+                    # nor does its log name a computer: not a player's, not a server's
+                    assert not re.match(r"log .*(localhost|127\.0|10\.99\.|10\.88\.|typ )", line), (p.name, line)
         except BaseException:
             for f in sorted(logs.glob("*.log")):
                 print(f"---- {f.name}\n{f.read_text(encoding='utf-8', errors='replace')[-2500:]}")

@@ -89,8 +89,54 @@ static void about_page(void) {
     spymp_page_about(0);
 }
 
+// No address of a computer gets through, and what only looks like one stays.
+static void clean_text(void) {
+    static const char *const both[][2] = {
+        {"a=candidate:1 1 UDP 2122317823 192.168.0.12 50312 typ host", "a=candidate:1 1 UDP 2122317823 <address> 50312 typ host"},
+        {"1.2.3.4:5000 <-> (10.0.0.1), 8.8.8.8.", "<address>:5000 <-> (<address>), <address>."},
+        {"peer=2001:db8::12:5 fe80::1%3 [::1]:80 ::ffff:1.2.3.4", "peer=<address> <address>%3 [<address>]:80 <address>"},
+        {"remote:2001:db8:0:1:2:3:4:5: refused", "remote:<address>: refused"},
+        {"GET https://play.example.net:7000/seat/v1/status failed", "GET https://<address>/seat/v1/status failed"},
+        {"http://1.2.3.4:7002, http://[2001:db8::1]:80/x", "http://<address>, http://<address>/x"},
+        {"https://github.com@evil.example.net/ https://notgithub.com/", "https://<address>/ https://<address>/"},
+        {"https://spyagentmp.infinitymp.dev/a https://api.github.com/b", NULL},
+        {"[12:30:11.250] 2026-12-26 12:30:11 Windows 10.0.26300, driver 32.0.15.7270, v1.1.1, 1.2.3.4.5", NULL},
+        {"std::string Foo::bar 1:2 ::", NULL}, {"", NULL},
+    };
+    char got[300];
+    for (size_t i = 0; i < sizeof both / sizeof both[0]; i++) {
+        mod_clean(both[i][0], got, sizeof got);
+        const char *want = both[i][1] ? both[i][1] : both[i][0];
+        if (strcmp(got, want)) fprintf(stderr, "FAIL mod_clean: %s\n  is     %s\n  not    %s\n", both[i][0], got, want), failures++;
+    }
+    mod_clean("::1 ::1", got, 6);   // no room: cut, never past the end
+    CHECK(!strcmp(got, "<addr"));
+
+    // a log: only this version's, line by line, and without what is too long for one
+    static const char from[] = "spymp-test-from.log", to[] = "spymp-test-to.log";
+    FILE *f = fopen(from, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    fputs("SpyAgentMP 9.9.9 on GoldenEye\r\nfrom 1.2.3.4\r\n", f);
+    for (int i = 0; i < 5000; i++) fputs("5.6.7.8 ", f);
+    fputs("\nthe end", f);
+    fclose(f);
+    static char all[100000];
+    CHECK(!mod_clean_copy(from, to, "SpyAgentMP 9.9.8 on") && (f = fopen(to, "rb")) == NULL);
+    CHECK(mod_clean_copy(from, to, "SpyAgentMP 9.9.9 on") && (f = fopen(to, "rb")) != NULL);
+    if (f) {
+        all[fread(all, 1, sizeof all - 1, f)] = 0;
+        fclose(f);
+        CHECK(!strncmp(all, "SpyAgentMP 9.9.9 on GoldenEye\r\nfrom <address>\r\n<address> ", 57));
+        CHECK(!strstr(all, "5.6.7") && strstr(all, " (cut)\nthe end"));
+    }
+    remove(from), remove(to);
+    CHECK(!mod_clean_copy(from, to, NULL));   // there is none
+}
+
 #define OFFICIAL "https://spyagentmp.infinitymp.dev"
 #define OTHER "https://play.example.net"
+#define OTHER_KEY "6f7a9cbae69e0eab"   // as 2.3.x makes it
 #define IDENTITY "https://id.example.net"
 #define SET(...) settings((const char *const[]){__VA_ARGS__, NULL})
 
@@ -108,9 +154,19 @@ static void old_settings(void) {
     CHECK(!own_read(OFFICIAL, &a));   // an Infinity account's PIN is no server's own
     CHECK(!strcmp(setting("pin"), "123456") && !strcmp(setting("identity"), IDENTITY));   // and 2.3.x finds it again
 
-    // written by hand: a server with accounts of its own, and one of those
+    // written by hand: nobody knows which server it was for, as a launcher may have written another one since
     SET("server", OTHER, "pin_name", "Rafa", "pin", "222222", "consent18", "1");
     CHECK(own_server(base, sizeof base) == 1 && !strcmp(base, OTHER));
+    CHECK(!own_read(OTHER, &a) && !own_read("https://another.example.net", &a) && !own_read(OFFICIAL, &a));
+    CHECK(!strcmp(setting("pin"), "222222"));   // and it stays where it was, until another place is chosen
+    own_select(OFFICIAL, IDENTITY);
+    CHECK(!setting("pin")[0] && !setting("acct.list")[0]);
+    own_select(OTHER, "");
+    CHECK(!own_read(OTHER, &a) && !setting("pin")[0]);
+
+    // one that signed in with 2.3.x: a server with accounts of its own, and one of those
+    SET("server", OTHER, "pin_name", "Rafa", "pin", "222222", "consent18", "1", "acct.list", OTHER_KEY, "acct." OTHER_KEY ".server", OTHER,
+        "acct." OTHER_KEY ".name", "Rafa", "acct." OTHER_KEY ".pin", "222222", "acct." OTHER_KEY ".consent", "1");
     CHECK(own_read(OTHER, &a) && !strcmp(a.name, "Rafa") && !strcmp(a.pin, "222222") && a.consent);
     CHECK(!own_read("https://another.example.net", &a) && !own_read(OFFICIAL, &a));
     // to the official one and back: the account is kept, and never the other server's
@@ -156,6 +212,7 @@ int main(void) {
     CHECK(seatapi_base("https://play.example.net:7000", base, sizeof base) && !strcmp(base, "https://play.example.net:7000"));
     CHECK(seatapi_retired("https://spyagentmp.anarqz.dev") && !seatapi_retired("https://spyagentmp.infinitymp.dev"));
     about_page();
+    clean_text();
     old_settings();
     if (failures) return 1;
     puts("spyagentmp tests: ok");

@@ -25,12 +25,13 @@ static char g_folder[600], g_data[600];
 
 // ---- mod.h, over the game's table
 void mod_log(const char *fmt, ...) {
-    char line[1024];
+    char line[1024], clean[1200];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
-    g_api->log(g_self, GE_LOG_INFO, line);
+    mod_clean(line, clean, sizeof clean);
+    g_api->log(g_self, GE_LOG_INFO, clean);
 }
 const char *mod_folder(void) { return g_folder; }
 const char *mod_data(void) { return g_data; }
@@ -83,7 +84,8 @@ GE_PLUGIN_EXPORT int ge_plugin_init(const GePluginApi *api, uint32_t api_version
         *message = "the game refused the Online page";
         return 3;
     }
-    mod_log("SpyAgentMP %s on GoldenEye %s (build %.16s), instance %d", SPYMP_VERSION, mod_game_version(),
+    // (a bug report takes the logs that have this line, page.c)
+    mod_log("SpyAgentMP " SPYMP_VERSION " on GoldenEye %s (build %.16s), instance %d", mod_game_version(),
             api->game_build ? api->game_build : "?", api->instance);
     own_start();
     net_start();

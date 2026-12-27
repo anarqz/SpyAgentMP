@@ -21,9 +21,12 @@
 #include "seatapi.h"
 #include "syslink.h"
 
+#include "parts/src/os.h"   // infinity-sdk: a folder's files
+
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -569,33 +572,68 @@ static void update_rows(Build *b) {
     if (back_row(b, "up.back")) show(VIEW_MAIN);
 }
 
-// ---- a bug report (infinity-sdk/parts): a zip with the game's logs, which hold the mod's lines, on the player's desktop
+// ---- a bug report (infinity-sdk/parts): a zip on the player's desktop, with the game's logs, which hold the mod's lines.
+// Players put it into a public issue: only logs of this version go in (2.3.x wrote the other players' addresses), and only
+// copies without addresses, as the game and other mods write there too.
 enum { BUG_NONE, BUG_RUNNING, BUG_DONE };
 static atomic_int g_bug_state;
 static InfinityReport g_bug;
 
+enum { BUG_LOGS = 32 };   // the game keeps 20
+static int newer(const void *x, const void *y) {
+    const InfpOsDirEntry *a = x, *b = y;
+    return a->mtime < b->mtime ? 1 : a->mtime > b->mtime ? -1 : strcmp(b->name, a->name);
+}
+
+// The copies, in the mod's own data folder until the zip is made. Returns how many.
+typedef struct BugCopy { char path[700], name[300]; } BugCopy;
+static int bug_copies(const char *logs, BugCopy *c) {
+    enum { DIR_MOST = 256 };
+    char from[1000];
+    int n = 0;
+    InfpOsDirEntry *e = malloc(DIR_MOST * sizeof *e);
+    const int count = e ? infp_os_list_dir(logs, e, DIR_MOST) : 0;
+    if (count > 0) qsort(e, (size_t)count, sizeof *e, newer);
+    for (int i = 0; i < count && n < BUG_LOGS; i++) {
+        if (e[i].dir || strncmp(e[i].name, "ge_", 3)) continue;
+        snprintf(from, sizeof from, "%s/%s", logs, e[i].name);
+        snprintf(c[n].path, sizeof c[n].path, "%s/bug-%d.log", mod_data(), n);
+        snprintf(c[n].name, sizeof c[n].name, "logs/%s", e[i].name);
+        n += mod_clean_copy(from, c[n].path, "SpyAgentMP " SPYMP_VERSION " on GoldenEye");
+    }
+    free(e);
+    snprintf(from, sizeof from, "%s/../../.spyagentmp-update/updater.log", mod_folder());
+    snprintf(c[n].path, sizeof c[n].path, "%s/bug-updater.log", mod_data());
+    snprintf(c[n].name, sizeof c[n].name, "updater.log");
+    return n + mod_clean_copy(from, c[n].path, NULL);
+}
+
 static void bug_job(void *arg) {
     (void)arg;
-    char base[256], logs[700], newest[720], updater[700], facts[600];
+    static BugCopy copies[BUG_LOGS + 1];   // the worker's only
+    InfinityReportFile files[BUG_LOGS + 1];
+    char base[256], logs[700], facts[600];
     OwnAccount own;
     SyslinkView v;
     own_server(base, sizeof base);
     own_read(base, &own);
     syslink_view(&v);
     snprintf(logs, sizeof logs, "%s/../../runtime/logs", mod_folder());
-    snprintf(newest, sizeof newest, "%s/ge_*", logs);
-    snprintf(updater, sizeof updater, "%s/../../.spyagentmp-update/updater.log", mod_folder());
-    const InfinityReportFile files[] = {{newest, "logs/", INFINITY_REPORT_IF_ROOM}, {updater, "updater.log", INFINITY_REPORT_IF_ROOM}};
-    snprintf(facts, sizeof facts, "Game: GoldenEye 007 XBLA PC %s\nServer: %s\nOnline: %d %s\nIn a match: %s", mod_game_version(), base, v.state, v.note, v.room ? "yes" : "no");
+    const int n = bug_copies(logs, copies);
+    for (int i = 0; i < n; i++) files[i] = (InfinityReportFile){copies[i].path, copies[i].name, INFINITY_REPORT_IF_ROOM};
+    char note[sizeof v.note * 2];
+    mod_clean(v.note, note, sizeof note);
+    snprintf(facts, sizeof facts, "Game: GoldenEye 007 XBLA PC %s\nServer: %s\nOnline: %d %s\nIn a match: %s", mod_game_version(), own_kind(base), v.state, note, v.room ? "yes" : "no");
     const char *const secrets[] = {own.pin};
     const InfinityReportConfig c = {
-        .size = sizeof c, .file_count = sizeof files / sizeof files[0], .id = "spyagentmp", .name = "SpyAgentMP", .version = SPYMP_VERSION,
+        .size = sizeof c, .file_count = (uint32_t)n, .id = "spyagentmp", .name = "SpyAgentMP", .version = SPYMP_VERSION,
         .issues = "https://github.com/" INFINITY_PRODUCT_REPO "/issues/new?template=bug_report.yml", .facts = facts,
         .secrets = secrets, .secret_count = own.pin[0] ? 1 : 0, .files = files, .folder = logs,
     };
     memset(&g_bug, 0, sizeof g_bug);
     g_bug.size = sizeof g_bug;
     if (!infinity_report_make(&c, &g_bug)) mod_log("bug report: %s", g_bug.error);
+    for (int i = 0; i < n; i++) infp_os_remove(copies[i].path);
     memset(&own, 0, sizeof own);
     atomic_store(&g_bug_state, BUG_DONE);
 }
@@ -614,7 +652,7 @@ static void bug_rows(Build *b) {
         say(b, GE_ROW_INFO, mod_tr("spyagentmp.bug.next", "Drag it into the form that opens in your browser. Nothing is sent by itself."));
         if (act_row(b, mod_tr("spyagentmp.bug.open", "Open the form"), NULL, "bug.open")) net_post(bug_open_job, NULL);
     } else {
-        say(b, GE_ROW_INFO, mod_tr("spyagentmp.bug.about", "Puts the game's logs into one file on your desktop, without your PIN or passes. Nothing is sent by itself."));
+        say(b, GE_ROW_INFO, mod_tr("spyagentmp.bug.about", "Puts this version's logs into one file on your desktop: no PIN, pass or IP address, but players' gamertags. Nothing is sent by itself."));
         if (state == BUG_DONE) add_wrapped(b, GE_ROW_WARN, g_bug.error, 0, 3);
         if (act_row(b, mod_tr("spyagentmp.bug.make", "Make the report"), NULL, "bug.make")) {
             atomic_store(&g_bug_state, BUG_RUNNING);
