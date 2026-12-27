@@ -58,7 +58,7 @@ static uint64_t key_of(const char *origin) {
 int own_older_official(const char *base) {
     const uint64_t key = key_of(base);
 #ifdef SPYMP_TESTING
-    if (key == 0x3f1cab850942dfffull) return 1;   // http://older.localhost:9
+    if (key == 0x61b7bb1b5f7193bbull) return 1;   // http://spyagentmp.localhost:3
 #endif
     return key == FIRST_OFFICIAL || key == 0xed82dfc3d5b89da8ull || key == 0x2366cfbe62b08c92ull;
 }

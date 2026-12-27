@@ -24,10 +24,14 @@ import urllib.request
 import zipfile
 
 GAME = "spyagentmp"
-SEAT = "http://spyagentmp.localhost:7470"   # a name, as Infinity lists no server at an address like 127.0.0.1
-OWN = "http://127.0.0.1:7480"               # a server with accounts of its own
-GONE = "http://away.localhost:9"            # nobody answers there
-OLDER = "http://older.localhost:9"          # nor there: the official server had this address, for a plugin built for tests
+# A name, as Infinity lists no server at an address like 127.0.0.1. It is the only one, with a port for each server: not every
+# computer knows names under .localhost, so CI has this one in its hosts file, and run() looks for it.
+NAME = "http://spyagentmp.localhost"
+SEAT = NAME + ":7470"
+OWN = "http://127.0.0.1:7480"   # a server with accounts of its own
+GONE = NAME + ":2"              # nobody answers there
+OLDER = NAME + ":3"             # nor there: the official server had this address, for a plugin built for tests
+ANOTHER = NAME + ":4"           # nor there
 IDENTITY = "http://127.0.0.1:7461"
 
 
@@ -110,7 +114,6 @@ class Lists(http.server.BaseHTTPRequestHandler):
     """The network's Beholder, with this server list."""
     servers = None   # the addresses in it; None: it can't be read
     official = ()    # which of them are official
-    asked = 0        # how often anybody asked this one itself, as a server called count.localhost
 
     def do_GET(self):
         self.answer(None)
@@ -122,13 +125,7 @@ class Lists(http.server.BaseHTTPRequestHandler):
     do_DELETE = do_GET
 
     def answer(self, body):
-        if self.headers.get("host", "").startswith("count."):
-            Lists.asked += 1
-            status, said = 503, b"{}"
-        elif self.headers.get("host", "").startswith("slow."):   # official too, and far away
-            time.sleep(0.4)
-            status, said = 200, b'{"bootId": "b", "name": "slow", "lobbyEndpoint": "x:1", "seatsTotal": 1, "seated": 0, "queued": 0, "lobbies": {}}'
-        elif self.path.split("?")[0].endswith("/listings"):
+        if self.path.split("?")[0].endswith("/listings"):
             status, said = 503, b"{}"
             if Lists.servers is not None:
                 status, said = 200, json.dumps({"kind": "server", "items": [
@@ -143,6 +140,24 @@ class Lists(http.server.BaseHTTPRequestHandler):
             except urllib.error.HTTPError as e:
                 status, said = e.code, e.read()
         self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(said)))
+        self.end_headers()
+        self.wfile.write(said)
+
+    def log_message(self, *args):
+        pass
+
+
+class Counts(http.server.BaseHTTPRequestHandler):
+    """A server that counts how often anybody asked it. `far`: one that takes a while to answer, else it has only errors."""
+
+    def do_GET(self):
+        self.server.asked += 1
+        if self.server.far:
+            time.sleep(0.4)
+        said = b'{"bootId": "b", "name": "slow", "lobbyEndpoint": "x:1", "seatsTotal": 1, "seated": 0, "queued": 0, "lobbies": {}}' if self.server.far else b"{}"
+        self.send_response(200 if self.server.far else 503)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(said)))
         self.end_headers()
@@ -264,9 +279,11 @@ def leave(*players):
 def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
     """Raises when something isn't as it should be."""
     try:
-        socket.gethostbyname("spyagentmp.localhost")
+        socket.gethostbyname(NAME[7:])
     except OSError:
-        raise RuntimeError("this system doesn't know names under .localhost: add \"127.0.0.1 spyagentmp.localhost\" to its hosts file") from None
+        raise RuntimeError(f"this system doesn't know names under .localhost: add \"127.0.0.1 {NAME[7:]}\" to its hosts file") from None
+    other = {n for f in pathlib.Path(__file__).parent.glob("*.*") for n in re.findall(r"[\w-]+\.localhost", f.read_text(encoding="utf-8"))} - {NAME[7:]}
+    assert not other, f"some computers don't know {other}: another port of {NAME} does it"
     started, players = [], []
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True, prefix="spymp-") as tmp:
         tmp = pathlib.Path(tmp)
@@ -324,7 +341,11 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             return ask(server + "/seat/v1/status")[1].get("seated")
 
         lists = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Lists)
-        threading.Thread(target=lists.serve_forever, daemon=True).start()
+        slow, count = (http.server.ThreadingHTTPServer(("127.0.0.1", 0), Counts) for _ in range(2))
+        slow.far, count.far = True, False
+        for one in (lists, slow, count):
+            one.asked = 0
+            threading.Thread(target=one.serve_forever, daemon=True).start()
         listed = {"INFINITY_BEHOLDER": f"http://127.0.0.1:{lists.server_address[1]}"}
         try:
             network = start("network", [dev_exe, "servers", GAME, "Ann", "Bob", "Cid", "Dan", "Moe", "Eve"], stdin=subprocess.PIPE)
@@ -356,7 +377,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             bob.press("Ann")
             bob.press("Join")
             bob.says(f"The server list can't be read to check {SEAT}, so nothing changed.")
-            Lists.servers = ["http://another.localhost:9"]
+            Lists.servers = [ANOTHER]
             bob.press("Ann")
             bob.press("Join")
             bob.says(f"{SEAT} isn't in the server list, so nothing changed. If you trust it, type it under Server.")
@@ -460,9 +481,9 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             new.wait("^state 1 ")
             print("  signed in on the page with Discord's stand-in: Nia is seated")
             # started to play on a server that isn't listed (any more): stays where they were
-            moe = play("Moe", more=dict(listed, INFINITY_PLAY="http://elsewhere.localhost:7999"))
+            moe = play("Moe", more=dict(listed, INFINITY_PLAY=NAME + ":5"))
             moe.wait("^state 1 ")
-            said = "http://elsewhere.localhost:7999 isn't in the server list, so nothing changed."
+            said = NAME + ":5 isn't in the server list, so nothing changed."
             moe.says(said)
             moe.press("Friends")
             moe.press("Back")
@@ -481,12 +502,15 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             print("  no server yet, and no list:", eve.wait("^state 3 .*list|^state 0 .*list", 0, 40)[8:])
             eve.press("Server")
             eve.shows("None yet")
-            Lists.servers = ["http://another.localhost:9"]
+            Lists.servers = [ANOTHER]
             print("  a list without an official one:", eve.wait("^state 0 There is no official server", 0, 40)[8:])
-            slow = f"http://slow.localhost:{lists.server_address[1]}"
-            Lists.servers += [slow, "http://spyagentmp.localhost:9", SEAT]
-            Lists.official = (slow, "http://spyagentmp.localhost:9", SEAT)
+            far = f"{NAME}:{slow.server_port}"
+            answers(far, network)
+            slow.asked = 0
+            Lists.servers += [far, NAME + ":9", SEAT]
+            Lists.official = (far, NAME + ":9", SEAT)
             eve.wait("^state 1 ", 0, 90)
+            assert slow.asked, "the far one wasn't measured"
             assert eve.server() == SEAT and eve.kept("official") == SEAT
             eve.end()
             print("  the nearest official one that answers is taken by itself")
@@ -509,7 +533,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             eve.end()
             print("  a friend names an older address of the official server, and there are several official ones: not followed")
             before = Lists.servers, Lists.official
-            Lists.servers, Lists.official = ["http://another.localhost:9", SEAT], (SEAT,)
+            Lists.servers, Lists.official = [ANOTHER, SEAT], (SEAT,)
             eve = play("Eve", GONE, more=dict(listed, INFINITY_PLAY=OLDER))
             eve.says("You play on Test server now.")
             eve.wait("^state 1 ")
@@ -528,8 +552,9 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             eve.end()
             print("  the official server itself has another address now: saved")
             Lists.servers, Lists.official = before
-            Lists.servers = [*Lists.servers, f"http://count.localhost:{lists.server_address[1]}"]
-            Lists.asked = 0
+            Lists.servers = [*Lists.servers, f"{NAME}:{count.server_port}"]
+            answers(Lists.servers[-1], network)
+            count.asked = 0
             for how, at, by in (("typed by the player", GONE, dict(server_by="typed " + GONE)), ("written by a launcher", GONE, dict(server_by="list " + SEAT)),
                                 ("on the player's own network, and nobody noted who chose it", "http://127.0.0.1:9", {})):
                 eve = play("Eve", at, more=listed, **by)
@@ -540,7 +565,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
                 assert eve.server() == at, how
                 eve.end()
                 print(f"  the same, {how}: it stays")
-            assert not Lists.asked, "a community server was asked, and not by the page"
+            assert not count.asked, "a community server was asked, and not by the page"
             Lists.servers, k = None, Lists.servers
             eve = play("Eve", GONE, more=dict(listed, INFINITY_PLAY=SEAT), server_by="typed " + GONE)
             eve.wait("the server list can't be read")
@@ -608,7 +633,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             until("every seat is given back", lambda: seated(OWN) == 0)
             # the official server has accounts of its own, kept under the key of its first address: found under its new name,
             # and nobody else gets that PIN
-            old, new_name = "b707203be6a38717", OWN.replace("127.0.0.1", "spyagentmp.localhost")
+            old, new_name = "b707203be6a38717", OWN.replace("http://127.0.0.1", NAME)
             Lists.servers, Lists.official = [new_name], ()
             rafa = play("Rafa", new_name, "new", more=listed, **signed_in(GONE, "Rafa", made["pin"], old))
             rafa.wait("^state 0 .*Sign in", 0, 40)
@@ -627,7 +652,7 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
             rafa.end()
             print("  the official server has another name: its gamertag and PIN are found")
             # a community server that is started again, for longer than the list keeps it
-            home = OWN.replace("127.0.0.1", "home.localhost")
+            home = new_name
             Lists.servers, Lists.official = [home, SEAT], (SEAT,)
             moe = play("Moe", home, more=listed, server_by="list " + home, **signed_in(home, "Rafa", made["pin"]))
             moe.wait("Rafa is seated on a community server")
@@ -713,8 +738,9 @@ def run(player_exe, plugin, library, server_exe, dev_exe, fake_seat, sdk_tests):
                 print(f"---- {p.name}\n" + "\n".join(p.lines[-60:]))
             raise
         finally:
-            lists.shutdown()
-            lists.server_close()
+            for one in (lists, slow, count):
+                one.shutdown()
+                one.server_close()
             for p in reversed(started):
                 if p.poll() is None:
                     p.kill()

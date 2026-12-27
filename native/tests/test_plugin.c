@@ -346,7 +346,7 @@ static void stands_in(void) {
     CHECK(!own_standing_in() && !strcmp(setting("server"), OFFICIAL) && !strcmp(setting("server_by"), "list " OFFICIAL));
     CHECK(own_read(OTHER, &a) && !strcmp(a.pin, "222222"));
 
-    CHECK(own_older_official("http://older.localhost:9") && !own_older_official(OFFICIAL) && !own_older_official(""));
+    CHECK(own_older_official("http://spyagentmp.localhost:3") && !own_older_official(OFFICIAL) && !own_older_official(""));
     net_silent(OTHER);
     net_answered(OFFICIAL);
     CHECK(net_test_silent());
